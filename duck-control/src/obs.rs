@@ -156,6 +156,12 @@ impl Observation {
         &self.data
     }
 
+    /// Exports trained with an unbound body block declare six trailing zero slots.
+    pub fn with_body_padding(mut self) -> Self {
+        self.data[55..61].fill(0.0);
+        self
+    }
+
     /// An all-zero observation, for warming a session up before the control loop starts.
     ///
     /// Not a valid robot state — it is only ever fed to an inference whose output is
@@ -254,6 +260,16 @@ impl Observation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn body_padding_only_clears_the_final_six_slots() {
+        let values = std::array::from_fn(|i| (i + 1) as f32);
+        let original = super::Observation::from(values);
+        let padded = original.with_body_padding();
+        assert_eq!(original.as_slice(), &values);
+        assert_eq!(&padded.as_slice()[..55], &values[..55]);
+        assert_eq!(&padded.as_slice()[55..], &[0.0; 6]);
+    }
+
     use super::*;
     use crate::model::DEFAULT_POSITION;
 

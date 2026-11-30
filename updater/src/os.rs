@@ -449,17 +449,30 @@ exit 0
 
     #[tokio::test]
     async fn a_board_without_the_script_says_so() {
-        let tools = Tools {
-            script: "/nonexistent/microduck-osupdate".into(),
-            ..Tools::system()
-        };
+        let (dir, mut tools) = stubs("exit 99");
+        std::fs::remove_file(&tools.script).unwrap();
+        // A missing A/B entry point must refuse before probing units or starting tools.
+        write_exec(
+            &tools.systemctl,
+            &format!(
+                "#!/bin/sh\ntouch {}/unexpected-tool\n",
+                dir.path().display()
+            ),
+        );
+        tools.script = dir.path().join("missing-osupdate");
         for e in [
             status(&tools).await.unwrap_err(),
             check(&tools).await.unwrap_err(),
             start(&tools, &Action::Switch).await.unwrap_err(),
+            start(&tools, &Action::Apply(None)).await.unwrap_err(),
+            start(&tools, &Action::Apply(Some("invalid".into())))
+                .await
+                .unwrap_err(),
         ] {
             assert_eq!(e.code, proto::code::NOT_SUPPORTED, "{}", e.message);
         }
+        assert!(!dir.path().join("unexpected-tool").exists());
+        assert!(!dir.path().join("calls").exists());
     }
 
     #[tokio::test]

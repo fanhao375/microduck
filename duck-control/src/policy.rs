@@ -234,6 +234,15 @@ pub struct PolicyPaths {
     pub skills: Vec<PathBuf>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LoadedModel {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub task: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_execution_profile: Option<crate::deployment::RuntimeExecutionProfile>,
+}
+
 /// The loaded networks.
 ///
 /// A configured path that fails to load fails the whole load — the policies ship inside the
@@ -268,35 +277,72 @@ impl Policy {
             // on tick one would look exactly like a control loop that missed its deadline.
             // It also proves ONNX Runtime is actually present and usable, which with
             // `load-dynamic` is not known until something is run.
-            let zero = Observation::zeroed();
-            fn open_warm(path: &Path, zero: &Observation) -> Result<Network, PolicyError> {
-                let mut network = open(path)?;
-                network.run(zero)?;
-                network.reset();
-                Ok(network)
-            }
-            fn open_opt(
-                path: &Option<PathBuf>,
-                zero: &Observation,
-            ) -> Result<Option<Network>, PolicyError> {
-                path.as_deref().map(|p| open_warm(p, zero)).transpose()
-            }
-
-            Ok(Self {
-                walk: open_warm(&paths.walk, &zero)?,
-                stand: open_opt(&paths.stand, &zero)?,
-                sitstand: open_opt(&paths.sitstand, &zero)?,
-                ground_pick: open_opt(&paths.ground_pick, &zero)?,
+            let mut policy = Self {
+                walk: open(&paths.walk)?,
+                stand: paths.stand.as_deref().map(open).transpose()?,
+                sitstand: paths.sitstand.as_deref().map(open).transpose()?,
+                ground_pick: paths.ground_pick.as_deref().map(open).transpose()?,
                 skills: paths
                     .skills
                     .iter()
-                    .map(|path| open_warm(path, &zero))
+                    .map(|path| open(path))
                     .collect::<Result<Vec<_>, _>>()?,
                 standing_threshold,
                 active: None,
                 standing_disabled: false,
-            })
+            };
+            // Validate what will actually be retained, without reopening any contract.
+            policy.validate_loaded_contracts()?;
+            let zero = Observation::zeroed();
+            for network in std::iter::once(&mut policy.walk)
+                .chain(policy.stand.iter_mut())
+                .chain(policy.sitstand.iter_mut())
+                .chain(policy.ground_pick.iter_mut())
+                .chain(policy.skills.iter_mut())
+            {
+                network.run(&zero)?;
+                network.reset();
+            }
+            Ok(policy)
         })
+    }
+
+    fn validate_loaded_contracts(&self) -> Result<(), PolicyError> {
+        let mut firmware_p = None;
+        for (slot, network) in [
+            ("walk", Some(&self.walk)),
+            ("stand", self.stand.as_ref()),
+            ("sitstand", self.sitstand.as_ref()),
+            ("ground_pick", self.ground_pick.as_ref()),
+        ] {
+            if let Some(network) = network
+                && let Some(contract) = &network.contract
+            {
+                if contract.slot != slot {
+                    return Err(PolicyError::Inference(format!(
+                        "{}: wrong task for {slot}",
+                        network.loaded_model.path.display()
+                    )));
+                }
+                if firmware_p.is_some_and(|p| p != contract.firmware_p) {
+                    return Err(PolicyError::Inference(
+                        "BAM gains differ across loaded models".into(),
+                    ));
+                }
+                firmware_p = Some(contract.firmware_p);
+            }
+        }
+        for network in &self.skills {
+            if let Some(contract) = &network.contract {
+                if firmware_p.is_some_and(|p| p != contract.firmware_p) {
+                    return Err(PolicyError::Inference(
+                        "BAM gains differ across loaded models and skills".into(),
+                    ));
+                }
+                firmware_p = Some(contract.firmware_p);
+            }
+        }
+        Ok(())
     }
 
     /// Reserve the standing network: command magnitude no longer selects it, and only an
@@ -313,6 +359,22 @@ impl Policy {
         self.stand.is_some()
             && !self.standing_disabled
             && twist_magnitude <= self.standing_threshold
+    }
+
+    fn network(&self, net: Net) -> Option<&Network> {
+        match net {
+            Net::Walk => Some(&self.walk),
+            Net::Stand => self.stand.as_ref(),
+            Net::SitStand => self.sitstand.as_ref(),
+            Net::GroundPick => self.ground_pick.as_ref(),
+            Net::Skill(i) => self.skills.get(i),
+        }
+    }
+    pub fn contract(&self, net: Net) -> Option<&crate::deployment::Contract> {
+        self.network(net).and_then(|n| n.contract.as_ref())
+    }
+    pub fn loaded_model(&self, net: Net) -> Option<&LoadedModel> {
+        self.network(net).map(|n| &n.loaded_model)
     }
 
     pub fn has_standing(&self) -> bool {
@@ -454,13 +516,25 @@ pub fn validate(path: &Path) -> Result<(), PolicyError> {
     catching_ort_panics(|| open(path).map(drop))
 }
 
+/// Deployment preflight: the official loader plus one inference, without motor access.
+pub fn validate_and_warm(path: &Path) -> Result<(), PolicyError> {
+    ensure_runtime()?;
+    catching_ort_panics(|| {
+        let mut network = open(path)?;
+        network.run(&Observation::zeroed()).map(drop)
+    })
+}
+
 /// The mjlab/rsl_rl LSTM export passes state explicitly. Buffers belong to one
 /// session, are allocated at load, and are never shared between policy slots.
 struct Network {
+    contract: Option<crate::deployment::Contract>,
     session: Session,
     state: Option<LstmState>,
     action_name: String,
-    path: PathBuf,
+    // Identity belongs to the loaded network, so reporting it at 50 Hz needs no
+    // new strings or repeated hexadecimal formatting.
+    loaded_model: LoadedModel,
     digest: [u8; 32],
 }
 
@@ -478,7 +552,9 @@ impl Network {
     }
 
     fn run(&mut self, observation: &Observation) -> Result<[f32; ACTION_LEN], PolicyError> {
-        let fail = |e: String| PolicyError::Inference(format!("{}: {e}", self.path.display()));
+        let fail = |e: String| {
+            PolicyError::Inference(format!("{}: {e}", self.loaded_model.path.display()))
+        };
         if !observation.as_slice().iter().all(|v| v.is_finite()) {
             return Err(fail("non-finite observation".into()));
         }
@@ -590,11 +666,23 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
         path: path.to_owned(),
         source,
     })?;
-    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    open_from_bytes(path, &bytes)
+}
+
+fn open_from_bytes(path: &Path, bytes: &[u8]) -> Result<Network, PolicyError> {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let contract = if path.with_file_name("deployment-contract.json").exists() {
+        Some(
+            crate::deployment::Contract::load_for_model(path, bytes)
+                .map_err(PolicyError::Inference)?,
+        )
+    } else {
+        None
+    };
     let session = Session::builder()
         .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Level3))
         .and_then(|b| b.with_intra_threads(INTRA_THREADS))
-        .and_then(|b| b.commit_from_file(path))
+        .and_then(|b| b.commit_from_memory(bytes))
         .map_err(|source| PolicyError::Load {
             path: path.to_owned(),
             source,
@@ -682,11 +770,20 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
     } else {
         None
     };
+    let loaded_model = LoadedModel {
+        path: path.to_owned(),
+        sha256: digest.iter().map(|b| format!("{b:02x}")).collect(),
+        task: contract.as_ref().map(|c| c.task.clone()),
+        runtime_execution_profile: contract
+            .as_ref()
+            .and_then(|c| c.runtime_execution_profile.clone()),
+    };
     Ok(Network {
+        contract,
         session,
         state,
         action_name,
-        path: path.to_owned(),
+        loaded_model,
         digest,
     })
 }
@@ -694,6 +791,93 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn opened_session_contract_is_bound_to_the_supplied_model_snapshot() {
+        ensure_runtime().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../policies");
+        let path = root.join("walk/policy.onnx");
+        let other_bytes = std::fs::read(root.join("stand/policy.onnx")).unwrap();
+        match open_from_bytes(&path, &other_bytes) {
+            Err(error) => assert!(error.to_string().contains("checksum or task")),
+            Ok(_) => {
+                panic!("the same filesystem path cannot attach sidecars to another model snapshot")
+            }
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let absent_path = path.with_file_name("snapshot-only-does-not-exist.onnx");
+        let mut network = open_from_bytes(&absent_path, &bytes).unwrap();
+        assert_eq!(network.loaded_model.sha256, bytes_digest(&bytes));
+        assert_eq!(network.contract.as_ref().unwrap().slot, "walk");
+        assert!(
+            network
+                .run(&Observation::zeroed())
+                .unwrap()
+                .iter()
+                .all(|x| x.is_finite())
+        );
+    }
+
+    fn bytes_digest(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn bundle_validation_uses_retained_network_contracts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../policies");
+        let mut policy = Policy::load(
+            &PolicyPaths {
+                walk: root.join("walk/policy.onnx"),
+                stand: Some(root.join("stand/policy.onnx")),
+                skills: vec![root.join("roulade/policy.onnx")],
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        policy.validate_loaded_contracts().unwrap();
+        // The files stay valid: only the retained snapshot changes, deterministically.
+        let stand = policy.stand.as_mut().unwrap().contract.as_mut().unwrap();
+        stand.slot = "walk".into();
+        assert!(
+            policy
+                .validate_loaded_contracts()
+                .unwrap_err()
+                .to_string()
+                .contains("wrong task for stand")
+        );
+        let stand = policy.stand.as_mut().unwrap().contract.as_mut().unwrap();
+        stand.slot = "stand".into();
+        stand.firmware_p += 1;
+        assert!(
+            policy
+                .validate_loaded_contracts()
+                .unwrap_err()
+                .to_string()
+                .contains("BAM gains differ")
+        );
+        policy
+            .stand
+            .as_mut()
+            .unwrap()
+            .contract
+            .as_mut()
+            .unwrap()
+            .firmware_p -= 1;
+        policy.skills[0].contract.as_mut().unwrap().firmware_p += 1;
+        assert!(
+            policy
+                .validate_loaded_contracts()
+                .unwrap_err()
+                .to_string()
+                .contains("BAM gains differ")
+        );
+    }
 
     /// The threshold decides walking versus standing every tick, so it must match what the
     /// prototype uses or the robot changes gait at a different speed than it was tuned for.

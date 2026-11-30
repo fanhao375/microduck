@@ -87,6 +87,8 @@ pub struct Model {
     /// The layer under [`Self::doc`], if it has one: where it is, and what it says.
     base: Option<(PathBuf, toml::Table)>,
     defaults: toml::Value,
+    profile: crate::PadProfile,
+    profile_edits: BTreeMap<&'static str, crate::PadProfile>,
     /// Keyed by `section.key`. Applied to the document only on save.
     pub pending: BTreeMap<&'static str, Edit>,
     /// What has actually been written, across every save this session.
@@ -103,6 +105,33 @@ pub struct Model {
 }
 
 impl Model {
+    fn profile_key(key: &str) -> bool {
+        key.starts_with("pad.") || key == "netpad.timeout_ms"
+    }
+
+    fn pad_profile(&self) -> crate::PadProfile {
+        match self.pending.get("bus.protocol") {
+            Some(Edit::Set(value)) if value.as_str() == Some("feetech") => {
+                crate::PadProfile::Feetech
+            }
+            Some(Edit::Clear) => {
+                if self
+                    .defaults
+                    .get("bus")
+                    .and_then(|bus| bus.get("protocol"))
+                    .and_then(toml::Value::as_str)
+                    == Some("feetech")
+                {
+                    crate::PadProfile::Feetech
+                } else {
+                    crate::PadProfile::Official
+                }
+            }
+            Some(Edit::Set(_)) => crate::PadProfile::Official,
+            None => self.profile,
+        }
+    }
+
     /// Every key written this session, in the order it was first written.
     pub fn written(&self) -> &[String] {
         &self.written
@@ -159,12 +188,16 @@ impl Model {
         let base_text = read_or_empty(base)?;
         let (base_params, ignored_in_base) =
             Params::parse(&base_text).map_err(|e| format!("{}: {e}", base.display()))?;
+        base_params.validate(base).map_err(|e| e.to_string())?;
         let base_table: toml::Table = base_text
             .parse()
             .map_err(|e| format!("{}: {e}", base.display()))?;
         let mut model = Self::from_text(user, &read_or_empty(user)?)?;
         model.defaults = toml::Value::try_from(base_params).expect("Params serializes");
         model.base = Some((base.to_path_buf(), base_table));
+        let (effective, _) =
+            Params::parse(&model.merged()).map_err(|e| format!("{}: {e}", user.display()))?;
+        model.profile = crate::PadProfile::for_protocol(effective.bus.protocol);
         model.ignored_in_base = ignored_in_base;
         Ok(model)
     }
@@ -227,7 +260,8 @@ impl Model {
     pub fn from_text(path: &Path, text: &str) -> Result<Self, String> {
         // The daemon's own parse first: a file robotd would refuse is not a file to edit
         // blind, and the error names the line. One it would start on, unknown keys and all, is.
-        let (_, ignored) = Params::parse(text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (params, ignored) =
+            Params::parse(text).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut doc: DocumentMut = text
             .parse()
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -237,6 +271,8 @@ impl Model {
             doc,
             base: None,
             defaults: toml::Value::try_from(Params::default()).expect("Params serializes"),
+            profile: crate::PadProfile::for_protocol(params.bus.protocol),
+            profile_edits: BTreeMap::new(),
             pending: BTreeMap::new(),
             written: Vec::new(),
             ignored,
@@ -271,6 +307,14 @@ impl Model {
     pub fn rows(&self) -> Vec<Row> {
         REGISTRY
             .iter()
+            .chain(
+                (self.pad_profile() == crate::PadProfile::Feetech)
+                    .then_some(&crate::pad_bindings::FEETECH_DOWN),
+            )
+            .filter(|entry| {
+                !entry.key.starts_with("pad.")
+                    || self.pad_profile().default_skill(&entry.key[4..]).is_some()
+            })
             .map(|entry| {
                 let set = match self.pending.get(entry.key) {
                     Some(Edit::Set(value)) => Some(render(value)),
@@ -301,6 +345,27 @@ impl Model {
 
     /// The built-in default, rendered — `unset` for the Option fields that resolve elsewhere.
     fn default_for(&self, key: &str) -> String {
+        // A reset follows an explicit image setting before any protocol's implicit default.
+        if let Some((_, base)) = &self.base {
+            let mut parts = key.split('.');
+            if let Some(first) = parts.next()
+                && let Some(value) = base.get(first)
+                && let Some(value) = parts.try_fold(value, |value, part| value.get(part))
+            {
+                return match value {
+                    toml::Value::String(s) => s.clone(),
+                    value => value.to_string(),
+                };
+            }
+        }
+        if key == "netpad.timeout_ms" {
+            return self.pad_profile().default_netpad_timeout_ms().to_string();
+        }
+        if let Some(button) = key.strip_prefix("pad.")
+            && let Some(default) = self.pad_profile().default_skill(button)
+        {
+            return default.to_owned();
+        }
         match key
             .split('.')
             .try_fold(&self.defaults, |value, part| value.get(part))
@@ -363,6 +428,14 @@ impl Model {
     /// pinning it — a file full of explicitly-written defaults is the unreadable thing this
     /// tool exists to avoid.
     pub fn edit(&mut self, entry: &'static Entry, input: &str) -> Result<(), String> {
+        if let Some(button) = entry.key.strip_prefix("pad.")
+            && self.pad_profile().default_skill(button).is_none()
+        {
+            return Err(format!(
+                "no bindable button called {button:?}; expected one of {}",
+                self.pad_profile().names()
+            ));
+        }
         let input = input.trim();
         let optional = matches!(
             entry.kind,
@@ -371,7 +444,7 @@ impl Model {
         if input == self.default_for(entry.key)
             || (optional && (input == "unset" || input.is_empty()))
         {
-            self.pending.insert(entry.key, Edit::Clear);
+            self.queue(entry.key, Edit::Clear);
             return Ok(());
         }
         let value: toml_edit::Value = match entry.kind {
@@ -427,8 +500,16 @@ impl Model {
                 array.into()
             }
         };
-        self.pending.insert(entry.key, Edit::Set(value));
+        self.queue(entry.key, Edit::Set(value));
         Ok(())
+    }
+
+    fn queue(&mut self, key: &'static str, edit: Edit) {
+        if Self::profile_key(key) {
+            // Clear means this profile's default, for both button skills and the UDP timeout.
+            self.profile_edits.insert(key, self.pad_profile());
+        }
+        self.pending.insert(key, edit);
     }
 
     /// The next value a toggle key produces — what SPACE does. `None` for kinds that want
@@ -613,7 +694,13 @@ impl Model {
         let lock = lock(&self.path)?;
         // Before the re-read below, so the edits are rebased onto whatever adoption copied.
         if let Some((base, _)) = &self.base {
-            adopt_locked(&lock, base, &self.path)?;
+            let base = base.clone();
+            adopt_locked(&lock, &base, &self.path)?;
+            // Adoption and another writer can change the base while an editor stays open.
+            // Keep the original profile for the stale-transaction checks below.
+            let fresh = Self::load_layered(&base, &self.path)?;
+            self.base = fresh.base;
+            self.defaults = fresh.defaults;
         }
         if let Ok(fresh) = std::fs::read_to_string(&self.path)
             && let Ok(mut doc) = fresh.parse::<DocumentMut>()
@@ -622,9 +709,39 @@ impl Model {
             self.doc = doc;
         }
         let text = self.rendered();
+        let params = Params::from_text(&self.path, &self.merged())
+            .map_err(|e| format!("refusing to write a config robotd would reject: {e}"))?;
+        let final_profile = crate::PadProfile::for_protocol(params.bus.protocol);
+        if self
+            .profile_edits
+            .iter()
+            .any(|(key, profile)| self.pending.contains_key(key) && *profile != final_profile)
+        {
+            return Err("pad profile changed after queuing an input setting; select it again under the new profile before saving".to_owned());
+        }
+        if self.pending.keys().any(|key| {
+            key.strip_prefix("pad.")
+                .is_some_and(|button| final_profile.default_skill(button).is_none())
+        }) {
+            return Err(format!(
+                "pad profile changed; queued binding is unavailable (expected {}); reopen the editor",
+                final_profile.names()
+            ));
+        }
+        // Even a shared key may have been queued as Clear under another profile's defaults.
+        // Reject that stale transaction rather than silently changing its meaning on rebase.
+        if final_profile != self.pad_profile()
+            && self.pending.keys().any(|key| Self::profile_key(key))
+        {
+            return Err(
+                "pad profile changed while editing; reopen the editor before saving bindings"
+                    .to_owned(),
+            );
+        }
         self.write_through(&lock, &text)?;
         // The document on disk is now the rendered one; fold the edits in.
         self.doc = text.parse().expect("just validated");
+        self.profile = final_profile;
         for key in self.pending.keys() {
             let key = (*key).to_owned();
             if !self.written.contains(&key) {
@@ -632,6 +749,7 @@ impl Model {
             }
         }
         self.pending.clear();
+        self.profile_edits.clear();
         Ok(())
     }
 
@@ -675,11 +793,6 @@ impl Model {
 /// An exclusive hold on the config file, for the duration of one read-modify-write.
 type Lock = std::fs::File;
 
-/// The file an edit to the config at `path` actually writes: the user layer, when it has one.
-fn written_path(path: &Path) -> PathBuf {
-    crate::user_layer_for(path).unwrap_or_else(|| path.to_path_buf())
-}
-
 /// A file's text, or nothing when there is no file.
 fn read_or_empty(path: &Path) -> Result<String, String> {
     crate::read_optional(path)
@@ -691,10 +804,13 @@ fn read_or_empty(path: &Path) -> Result<String, String> {
 /// ([`adopt_base_edits`]) — so this edit cannot be the one that creates the user layer and
 /// strands them in the base.
 fn lock_for_edit(path: &Path) -> Result<Lock, String> {
-    let written = written_path(path);
-    let lock = lock(&written)?;
-    if written != path {
-        adopt_locked(&lock, path, &written)?;
+    lock_for_edit_at(path, crate::user_layer_for(path).as_deref())
+}
+
+fn lock_for_edit_at(path: &Path, user: Option<&Path>) -> Result<Lock, String> {
+    let lock = lock(user.unwrap_or(path))?;
+    if let Some(user) = user {
+        adopt_locked(&lock, path, user)?;
     }
     Ok(lock)
 }
@@ -802,11 +918,23 @@ fn writable_hint(path: &Path, e: &std::io::Error) -> String {
 }
 
 /// The pad's button bindings as the daemon resolves them — config over the defaults.
-pub fn pad_bindings(path: &Path) -> Result<crate::PadParams, String> {
+pub fn pad_bindings(path: &Path) -> Result<crate::PadBindings, String> {
+    read_pad_bindings(path, None)
+}
+
+pub fn pad_bindings_for_profile(
+    path: &Path,
+    profile: crate::PadProfile,
+) -> Result<crate::PadBindings, String> {
+    read_pad_bindings(path, Some(profile))
+}
+
+fn read_pad_bindings(
+    path: &Path,
+    profile: Option<crate::PadProfile>,
+) -> Result<crate::PadBindings, String> {
     let text = crate::layered_text(path)?;
-    Params::parse(&text)
-        .map(|(params, _)| params.pad)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    crate::PadBindings::from_text(path, &text, profile)
 }
 
 /// Put a skill on a button, or clear it.
@@ -816,14 +944,61 @@ pub fn pad_bindings(path: &Path) -> Result<crate::PadParams, String> {
 /// *removed* rather than written out, keeping the file a list of decisions — which is also what
 /// makes `robotctl configure --list` mean something.
 pub fn bind_pad(path: &Path, button: &str, skill: &str) -> Result<(), String> {
-    let mut model = Model::load(path)?;
+    bind_pad_inner(path, None, button, skill)
+}
+
+pub fn bind_pad_for_profile(
+    path: &Path,
+    profile: crate::PadProfile,
+    button: &str,
+    skill: &str,
+) -> Result<(), String> {
+    bind_pad_inner(path, Some(profile), button, skill)
+}
+
+fn bind_pad_inner(
+    path: &Path,
+    profile: Option<crate::PadProfile>,
+    button: &str,
+    skill: &str,
+) -> Result<(), String> {
+    bind_pad_at(
+        path,
+        crate::user_layer_for(path).as_deref(),
+        profile,
+        button,
+        skill,
+    )
+}
+
+// Separate resolving the provisioned layer paths from the transaction so the same transaction
+// can be checked with temporary files, as `Model::load_layered` and `Params::load_layered` are.
+fn bind_pad_at(
+    path: &Path,
+    user: Option<&Path>,
+    profile: Option<crate::PadProfile>,
+    button: &str,
+    skill: &str,
+) -> Result<(), String> {
+    let lock = lock_for_edit_at(path, user)?;
+    let mut model = match user {
+        Some(user) => Model::load_layered(path, user)?,
+        None => Model::open(path)?,
+    };
+    if profile.is_some_and(|profile| profile != model.profile) {
+        return Err("pad profile changed; restart required before editing bindings".to_owned());
+    }
     let key = format!("pad.{button}");
     let entry = REGISTRY
         .iter()
+        .chain(
+            (model.profile == crate::PadProfile::Feetech)
+                .then_some(&crate::pad_bindings::FEETECH_DOWN),
+        )
         .find(|e| e.key == key)
         .ok_or_else(|| format!("{key} is not a key robotd knows"))?;
     model.edit(entry, skill)?;
-    model.save()
+    model.write_through(&lock, &model.rendered())
 }
 
 /// Declare the board, written out even when it is the default.
@@ -1023,8 +1198,10 @@ fn edits_in(path: &Path) -> Result<(toml::Table, Vec<String>), String> {
         .parse()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::normalise_renamed(&mut table);
+    let params = Params::parse_file(&table.to_string(), path, false).map_err(|e| e.to_string())?;
+    let profile = crate::PadProfile::for_protocol(params.bus.protocol);
     let (mut picked, mut keys) = (toml::Table::new(), Vec::new());
-    collect_edits(&table, "", &mut picked, &mut keys);
+    collect_edits(&table, "", profile, &mut picked, &mut keys);
     Ok((picked, keys))
 }
 
@@ -1130,6 +1307,7 @@ fn remove_key(table: &mut dyn toml_edit::TableLike, parts: &[&str]) {
 fn collect_edits(
     node: &toml::Table,
     prefix: &str,
+    profile: crate::PadProfile,
     picked: &mut toml::Table,
     keys: &mut Vec<String>,
 ) {
@@ -1139,7 +1317,11 @@ fn collect_edits(
         } else {
             format!("{prefix}.{name}")
         };
-        if crate::registry::entry_for(&key).is_some() {
+        // The down binding is a real Feetech setting outside the official shared schema.
+        // Its official-profile counterpart is retired, so only the owning profile adopts it.
+        let profile_extension =
+            profile == crate::PadProfile::Feetech && key == crate::pad_bindings::FEETECH_DOWN.key;
+        if crate::registry::entry_for(&key).is_some() || profile_extension {
             if key != "board.version" && !ever_shipped(&key, value) {
                 let mut at = &mut *picked;
                 for part in key.split('.').take(key.split('.').count() - 1) {
@@ -1153,7 +1335,7 @@ fn collect_edits(
                 keys.push(key);
             }
         } else if let toml::Value::Table(below) = value {
-            collect_edits(below, &key, picked, keys);
+            collect_edits(below, &key, profile, picked, keys);
         }
     }
 }
@@ -1172,6 +1354,106 @@ mod tests {
 
     fn entry(key: &str) -> &'static Entry {
         crate::registry::entry_for(key).expect("a registry key")
+    }
+
+    #[test]
+    fn a_layered_pad_binding_waits_for_the_destination_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.toml");
+        let user = dir.path().join("user.toml");
+        std::fs::write(&base, "[bus]\nprotocol = 'feetech'\n").unwrap();
+        std::fs::write(&user, "# owner\n").unwrap();
+        let held = lock(&user).unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_user = user.clone();
+        let worker = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            done_tx
+                .send(bind_pad_at(&base, Some(&worker_user), None, "a", "bow"))
+                .unwrap();
+        });
+        ready_rx.recv().unwrap();
+        let early = done_rx.recv_timeout(std::time::Duration::from_millis(200));
+        let finished_early = early.is_ok();
+        drop(held);
+        let result = early.unwrap_or_else(|_| {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+        });
+        worker.join().unwrap();
+        result.unwrap();
+        assert!(
+            !finished_early,
+            "pad.bind wrote while another writer held the user layer's lock"
+        );
+        assert!(std::fs::read_to_string(&user).unwrap().contains("bow"));
+    }
+
+    #[test]
+    fn a_staged_owner_write_rejects_a_base_that_became_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.toml");
+        let user = dir.path().join("user.toml");
+        std::fs::write(&base, "[control]\nhz = 50\n").unwrap();
+        std::fs::write(&user, "# original owner\n").unwrap();
+        let model = Model::load_layered(&base, &user).unwrap();
+        let held = lock(&user).unwrap();
+        std::fs::write(&base, "[control]\nhz = 0\n").unwrap();
+        assert!(
+            model.write_through(&held, "[control]\nhz = 50\n").is_err(),
+            "a merged-valid owner layer cannot hide an invalid base"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&user).unwrap(),
+            "# original owner\n"
+        );
+        assert!(!user.with_extension("toml.new").exists());
+    }
+
+    #[test]
+    fn first_adoption_moves_the_feetech_down_binding_and_keeps_unknown_fields_in_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.toml");
+        let user = dir.path().join("user.toml");
+        std::fs::write(&base, "[bus]\nprotocol = 'feetech'\n[pad]\ndpad_down = 'owner-special'\nfuture_button = 'leave in base'\n[future]\nopaque = true\n").unwrap();
+        let moved = adopt_base_edits(&base, &user).unwrap();
+        assert!(
+            moved.iter().any(|key| key == "pad.dpad_down"),
+            "a recognized profile extension is an owner setting too: {moved:?}"
+        );
+        let user_text = std::fs::read_to_string(&user).unwrap();
+        assert_eq!(
+            crate::PadBindings::from_text(&user, &user_text, Some(crate::PadProfile::Feetech))
+                .unwrap()
+                .dpad_down,
+            "owner-special"
+        );
+        assert!(!user_text.contains("future_button") && !user_text.contains("opaque"));
+        let base_text = std::fs::read_to_string(&base).unwrap();
+        assert!(!base_text.contains("owner-special"));
+        assert!(base_text.contains("future_button") && base_text.contains("opaque"));
+    }
+
+    #[test]
+    fn first_adoption_leaves_the_retired_official_down_key_in_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.toml");
+        let user = dir.path().join("user.toml");
+        std::fs::write(&base, "[pad]\ndpad_down = 'unknown-on-this-profile'\n").unwrap();
+        let moved = adopt_base_edits(&base, &user).unwrap();
+        assert!(!moved.iter().any(|key| key == "pad.dpad_down"));
+        assert!(
+            !std::fs::read_to_string(&user)
+                .unwrap()
+                .contains("dpad_down")
+        );
+        assert!(
+            std::fs::read_to_string(&base)
+                .unwrap()
+                .contains("unknown-on-this-profile")
+        );
     }
 
     /// An empty file is a robot on defaults: every row effective at its default, none
@@ -1450,7 +1732,13 @@ mod tests {
     fn every_live_template_value_is_listed() {
         let table: toml::Table = SHIPPED.parse().expect("parses");
         let (mut picked, mut keys) = (toml::Table::new(), Vec::new());
-        collect_edits(&table, "", &mut picked, &mut keys);
+        collect_edits(
+            &table,
+            "",
+            crate::PadProfile::Official,
+            &mut picked,
+            &mut keys,
+        );
         assert!(keys.is_empty(), "add these to EVER_SHIPPED: {keys:?}");
     }
 
@@ -1890,6 +2178,155 @@ mod tests {
         assert_eq!(bindings.b, "ground_pick");
     }
 
+    // A deployed FT file must not acquire the official layout merely because the release changed.
+    #[test]
+    fn feetech_bindings_keep_the_five_button_defaults_and_explicit_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        std::fs::write(
+            &path,
+            "[bus]\nprotocol = \"feetech\"\n[pad]\ndpad_down = \"bow\"\n",
+        )
+        .unwrap();
+        crate::Params::load(&path, true).unwrap();
+        let bindings = super::pad_bindings(&path).unwrap();
+        assert_eq!(bindings.skill("a"), Some("ground_pick"));
+        assert_eq!(bindings.skill("x"), Some("roulade"));
+        assert_eq!(bindings.skill("lb"), Some("kick_left"));
+        assert_eq!(bindings.skill("rb"), Some("kick_right"));
+        assert_eq!(bindings.skill("dpad_down"), Some("bow"));
+        assert_eq!(bindings.skill("b"), None);
+        assert_eq!(bindings.skill("y"), None);
+        let model = super::Model::load(&path).unwrap();
+        assert!(
+            model
+                .rows()
+                .iter()
+                .any(|row| row.entry.key == "pad.dpad_down")
+        );
+    }
+
+    #[test]
+    fn feetech_edit_preserves_extensions_and_resets_its_own_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        let original = "# FT owner\n[bus]\nprotocol = \"feetech\"\n[pad]\na = \"bow\"\ndpad_down = \"\" # intentionally off\n[future]\nsetting = 9\n";
+        std::fs::write(&path, original).unwrap();
+        super::bind_pad(&path, "a", "ground_pick").unwrap();
+        super::bind_pad(&path, "dpad_down", "sit_toggle").unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("# FT owner"));
+        assert!(written.contains("[future]"));
+        assert!(!written.contains("a ="));
+        assert!(!written.contains("dpad_down ="));
+        let before = written.clone();
+        assert!(super::bind_pad(&path, "b", "bow").is_err());
+        assert!(super::bind_pad(&path, "y", "bow").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn feetech_bad_known_binding_type_is_rejected_before_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        let original = "[bus]\nprotocol = \"feetech\"\n[pad]\ndpad_down = 7\n[future]\nx = true\n";
+        std::fs::write(&path, original).unwrap();
+        assert!(crate::Params::load(&path, true).is_err());
+        assert!(super::bind_pad(&path, "a", "bow").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn known_scalar_sections_are_rejected_instead_of_defaulted() {
+        let path = std::path::Path::new("private.toml");
+        for text in [
+            "pad = 7\n[bus]\nprotocol = \"feetech\"\n",
+            "bus = 7\n[future]\nx = true\n",
+        ] {
+            assert!(crate::Params::from_text(path, text).is_err());
+            assert!(super::Model::from_text(path, text).is_err());
+        }
+    }
+
+    #[test]
+    fn pending_bus_change_refreshes_the_editors_profile() {
+        let mut m = model("[bus]\nprotocol = \"feetech\"\n");
+        m.edit(entry("bus.protocol"), "dynamixel").unwrap();
+        let rows = m.rows();
+        assert!(rows.iter().any(|row| row.entry.key == "pad.b"));
+        assert!(!rows.iter().any(|row| row.entry.key == "pad.dpad_down"));
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.entry.key == "pad.a")
+                .unwrap()
+                .default,
+            "sit_toggle"
+        );
+    }
+
+    #[test]
+    fn stale_editor_cannot_reapply_pad_keys_across_a_profile_change() {
+        for (start, button, replacement) in [
+            ("[bus]\nprotocol = \"feetech\"\n", "dpad_down", ""),
+            ("", "b", "[bus]\nprotocol = \"feetech\"\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("robotd.toml");
+            std::fs::write(&path, start).unwrap();
+            let mut m = super::Model::load(&path).unwrap();
+            let row = m
+                .rows()
+                .into_iter()
+                .find(|row| row.entry.key == format!("pad.{button}"))
+                .unwrap();
+            m.edit(row.entry, "bow").unwrap();
+            std::fs::write(&path, replacement).unwrap();
+            assert!(m.save().is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+        }
+    }
+
+    #[test]
+    fn queued_default_cannot_change_meaning_when_the_draft_profile_changes() {
+        for (start, default, target) in [
+            (
+                "[bus]\nprotocol = \"feetech\"\n",
+                "ground_pick",
+                "dynamixel",
+            ),
+            ("", "sit_toggle", "feetech"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("robotd.toml");
+            std::fs::write(&path, start).unwrap();
+            let mut m = super::Model::load(&path).unwrap();
+            m.edit(entry("pad.a"), default).unwrap();
+            m.edit(entry("bus.protocol"), target).unwrap();
+            assert!(
+                m.save().is_err(),
+                "a queued reset belongs to its original profile"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), start);
+            // Re-selecting the binding after the profile change is an explicit new decision.
+            m.edit(entry("pad.a"), "bow").unwrap();
+            m.save().unwrap();
+            assert_eq!(super::pad_bindings(&path).unwrap().a, "bow");
+        }
+    }
+
+    #[test]
+    fn known_section_aliases_keep_type_and_duplicate_checks() {
+        let path = std::path::Path::new("private.toml");
+        for text in [
+            "imu_head = 7\n",
+            "[bus]\nprotocol = \"feetech\"\n[pad]\ndpad_down = \"bow\"\n[imu_head]\ngain = \"wrong\"\n",
+            "[imu_head]\ngain = 0.5\n[pad_imu_head_control]\ngain = 1.0\n[future]\nx = 1\n",
+        ] {
+            assert!(crate::Params::from_text(path, text).is_err(), "{text}");
+            assert!(super::Model::from_text(path, text).is_err(), "{text}");
+        }
+    }
+
     /// The shipped file, its `[board]` commented out, gains a real key — the default included,
     /// which an ordinary edit would have cleared — and keeps its comments.
     #[test]
@@ -1971,6 +2408,7 @@ mod tests {
             vec![
                 "board",
                 "bus",
+                "trunk_imu",
                 "control",
                 "update_gate",
                 "policy",

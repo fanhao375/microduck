@@ -155,6 +155,26 @@ impl Model {
         self.joint_names.iter().map(String::as_str)
     }
 
+    /// Fixed body-to-parent transforms, in body order, from the compiled model.
+    pub fn body_rest_poses(&self) -> &[Pose] {
+        &self.body_rest
+    }
+
+    /// Optional hinge index and unit axis, in body order.
+    pub fn body_hinges(&self) -> &[Option<(usize, [f64; 3])>] {
+        &self.body_joint
+    }
+
+    /// Immutable root-to-site links used by display clients to reproduce FK.
+    pub fn site_links(
+        &self,
+        site: SiteId,
+    ) -> impl Iterator<Item = (Pose, Option<(usize, [f64; 3])>)> + '_ {
+        self.chains[site.0]
+            .iter()
+            .map(|link| (link.rest, link.joint))
+    }
+
     /// Where a named joint lives in the angle slice. Resolve once, at setup.
     pub fn joint_index(&self, name: &str) -> Option<usize> {
         self.joint_names.iter().position(|n| n == name)

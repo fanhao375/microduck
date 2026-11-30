@@ -1,3 +1,4 @@
+// Modified 2026-10 by fanhao375 (microduck-replica): trunk IMU module over I2C; optional servo P/D/torque-limit file; BNO08x gyro-integrated attitude; see IMU-MODULE.md at the repository root.
 //! `robotd` — the robot control daemon.
 //!
 //! The 50 Hz control loop, the `robot.*` socket, and the health the updater gates on
@@ -19,9 +20,13 @@
 //! than hanging the caller.
 
 mod chorale;
+mod communication_stats;
 mod control;
 mod emotion;
+mod feetech_commissioning;
+mod feetech_read_only;
 mod head_imu;
+mod home_start;
 mod idle_head;
 mod intents;
 mod laser;
@@ -29,10 +34,20 @@ mod leds;
 mod params;
 mod pickup;
 mod posture;
+mod process_safety;
+mod raw_codec;
+mod raw_stream;
+mod roller;
+mod selftrained_profile;
+mod service_client;
 mod soc;
 mod soccer;
 mod sound;
+mod telemetry_geometry;
+mod telemetry_system;
 mod theremin;
+mod trunk_imu_i2c;
+mod trunk_imu_raw_log;
 mod vetbook;
 
 use std::path::{Path, PathBuf};
@@ -43,12 +58,14 @@ use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use clap::{Parser, Subcommand};
+use duck_control::DEFAULT_POSITION;
 use duck_control::fall::{FallPredictor, FallPredictorConfig};
 use duck_control::io::RobotIo;
 use duck_control::obs::{BodyPose, Command as PolicyCommand};
 use duck_control::policy::{DEFAULT_STANDING_THRESHOLD, Policy, PolicyError, PolicyPaths};
 use duck_control::safety::{Safety, SafetyConfig};
-use duck_control::{DEFAULT_POSITION, FakeIo, NUM_JOINTS};
+use duck_control::trunk_imu::{HostImu, TrunkImuKind};
+use duck_control::{FakeIo, NUM_JOINTS};
 use duck_ipc_proto as proto;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -133,7 +150,6 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 /// whether the button did anything, slow enough that a robot going from limp to standing does not
 /// snap. Not a parameter yet — one number with no evidence that anyone wants a different one.
 const HOME_RAMP: Duration = Duration::from_secs(2);
-
 /// Smoothing on the reported battery voltage. At one sample per [`RATE_WINDOW`] this is a
 /// ~10 s time constant, which is what makes the number readable: the raw voltage sags
 /// several tenths of a volt on every step and recovers between them, so an unsmoothed
@@ -345,7 +361,7 @@ impl LimpFall {
         }
         let mut target = [0.0; NUM_JOINTS];
         for (i, slot) in target.iter_mut().enumerate() {
-            *slot = from[i] + (DEFAULT_POSITION[i] - from[i]) * t;
+            *slot = from[i] + (duck_control::deployment::home()[i] - from[i]) * t;
         }
         Some(target)
     }
@@ -392,6 +408,14 @@ struct Args {
     #[arg(long)]
     no_policy: bool,
 
+    /// Read raw Feetech/FT5 telemetry inside robotd. Blocks ALL motor writes and intents.
+    #[arg(long, conflicts_with = "fake")]
+    read_only: bool,
+
+    /// Commission HD1910 joints through this service's socket and single bus owner.
+    #[arg(long, conflicts_with_all = ["fake", "read_only"])]
+    commissioning: bool,
+
     /// Report unhealthy. For exercising the updater's rollback path on a bench robot
     /// without having to break a real build.
     #[arg(long)]
@@ -413,6 +437,23 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Report the installed R17 adapter identity without opening a bus or socket.
+    DeploymentInfo,
+    /// Validate a deployment ONNX with the same loader, without opening a bus or socket.
+    ValidatePolicy { path: PathBuf },
+    /// Print the running daemon's native bus report over its socket. Does not open a UART.
+    BusStatus,
+    /// Position, centre and calibrate joints through the running commissioning service.
+    Bus {
+        #[command(subcommand)]
+        command: feetech_commissioning::BusCommand,
+    },
+    /// Enable the configured policy through the running service; no UART is opened here.
+    EnablePolicy,
+    /// Disable policy motion through the running service (return to home).
+    DisablePolicy,
+    /// Release all joints through the running motion service.
+    Relax,
     /// Enable torque and move to the home pose, then exit.
     ///
     /// Explicit, and separate from running the daemon, because the control loop must never
@@ -459,7 +500,7 @@ fn mode_code(mode: Mode) -> u8 {
 
 fn mode_of(code: u8) -> Mode {
     match code {
-        1 => Mode::Roller,
+        roller::CROUCH_CODE | roller::SPIN_CODE => Mode::Roller,
         _ => Mode::Walk,
     }
 }
@@ -684,6 +725,33 @@ fn drop_unloadable_overrides_with(
     if !policy_params.enabled {
         return;
     }
+    // control.48's `[policy] custom_only`: only this robot's own trained exports. A slot whose
+    // export is missing its deployment contract, or will not load, is switched off — walk takes
+    // the whole policy with it — and never falls back to a stock model.
+    if policy_params.custom_only {
+        for slot in Slot::ALL {
+            let cfg = policy_params.resolved();
+            let Some(path) = cfg.slot(slot) else {
+                continue;
+            };
+            let result = if !path.with_file_name("deployment-contract.json").is_file() {
+                Err(PolicyError::Inference(
+                    "self-trained-only mode requires an exported deployment contract".into(),
+                ))
+            } else {
+                validate(path)
+            };
+            if let Err(error) = result {
+                errors.set(slot, error.to_string());
+                if slot == Slot::Walk {
+                    policy_params.enabled = false;
+                } else {
+                    policy_params.set_slot(slot, Some("none".into()));
+                }
+            }
+        }
+        return;
+    }
     // A `walk = "none"` already in the file, from a `policy load walk none` this daemon used to
     // accept. `resolved` now falls back rather than panicking, so the robot walks — but it walks
     // with something the config does not name, which is exactly what this reports.
@@ -728,7 +796,54 @@ fn drop_unloadable_overrides_with(
     }
 }
 
+/// An RPC retains one Arc for its JSON and the capture clocks that JSON describes.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(transparent)]
+struct CachedBusReport {
+    value: serde_json::Value,
+    #[serde(skip)]
+    cached_at: Instant,
+    #[serde(skip)]
+    servo_observations: Option<duck_control::feetech::observations::Snapshot>,
+    #[serde(skip)]
+    imu_observation: Option<duck_control::feetech::imu_observation::Snapshot>,
+}
+impl CachedBusReport {
+    fn shared(value: serde_json::Value) -> Arc<Self> {
+        Arc::new(Self {
+            value,
+            cached_at: Instant::now(),
+            servo_observations: None,
+            imu_observation: None,
+        })
+    }
+}
+impl std::ops::Deref for CachedBusReport {
+    type Target = serde_json::Value;
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+impl std::fmt::Display for CachedBusReport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.value.fmt(formatter)
+    }
+}
+
 struct RobotState {
+    read_only: AtomicBool,
+    commissioning: AtomicBool,
+    feetech: bool,
+    deployment_context: std::sync::Mutex<selftrained_profile::Context>,
+    bus_commands: feetech_commissioning::Commands,
+    bus_status: ArcSwapOption<CachedBusReport>,
+    bus_snapshot: ArcSwapOption<feetech_commissioning::Status>,
+    bus_calibration: ArcSwapOption<serde_json::Value>,
+    raw: raw_stream::Hub,
+    startup: tokio::sync::watch::Sender<serde_json::Value>,
+    deployment_error: ArcSwapOption<String>,
+    control_exited: Arc<tokio::sync::Notify>,
+    /// Session-only multiplier shared by every policy; Home/calibration remain unchanged.
     /// Epoch for every timestamp below. `Instant` so the clock cannot go backwards.
     started: Instant,
     ticks: AtomicU64,
@@ -788,7 +903,8 @@ struct RobotState {
     /// Wakes the LED task now, rather than at its next second — a flashlight press, the shutdown.
     leds_changed: tokio::sync::Notify,
     /// Fan-out for `robot.state`. Bounded and lossy by design — see [`STATE_BUFFER`].
-    state_tx: tokio::sync::broadcast::Sender<proto::RobotState>,
+    /// Each receiver shares the immutable frame before its own rate check.
+    state_tx: tokio::sync::broadcast::Sender<Arc<proto::RobotState>>,
     /// What `btd` should be advertising, published when it changes.
     ///
     /// A broadcast channel like the state stream, and for the same reason: `btd` subscribes, and a
@@ -886,12 +1002,18 @@ struct RobotState {
     fallen: AtomicBool,
     /// The policy is driving and has been asked for a non-zero velocity.
     moving: AtomicBool,
-    /// Torque is on and the joints are at the home pose, so the policy can drive.
+    /// The HOME ramp completed and torque is on. Actual upright HOME readiness
+    /// is tracked separately by `home_start`.
     ///
     /// False covers two different states on purpose — never brought up, and ramping — because a
     /// client can act on neither: the answer to both is "wait, or press Start". The journal
     /// distinguishes them.
     homed: AtomicBool,
+    /// Manual LB started outside the running policy returns HOME. The existing
+    /// wire name also covers recovery from limp or an interrupted HOME ramp.
+    home_recovery: AtomicBool,
+    home_start: ArcSwapOption<home_start::Report>,
+    enable_refusal: ArcSwapOption<String>,
 
     /// The duck is parked in its seat, latched there by `sit_toggle`.
     ///
@@ -909,6 +1031,8 @@ struct RobotState {
     /// and never waits for it — see [`vetbook`].
     vetbook: vetbook::Book,
 
+    /// Policy-only reloads cannot repair a different running control cadence.
+    startup_control_hz: u32,
     period_us: u64,
     min_achieved_hz: f64,
     stall_periods: u32,
@@ -925,6 +1049,19 @@ impl RobotState {
         force_busy: bool,
     ) -> Self {
         Self {
+            read_only: AtomicBool::new(false),
+            commissioning: AtomicBool::new(false),
+            feetech: params.bus.protocol == params::BusProtocol::Feetech,
+            deployment_context: std::sync::Mutex::new(selftrained_profile::Context::new(false)),
+            bus_commands: feetech_commissioning::Commands::default(),
+            bus_status: ArcSwapOption::empty(),
+
+            bus_snapshot: ArcSwapOption::empty(),
+            bus_calibration: ArcSwapOption::empty(),
+            raw: raw_stream::Hub::default(),
+            startup: tokio::sync::watch::channel(serde_json::json!({"steps":{}})).0,
+            deployment_error: ArcSwapOption::empty(),
+            control_exited: Arc::new(tokio::sync::Notify::new()),
             started: Instant::now(),
             ticks: AtomicU64::new(0),
             missed: AtomicU64::new(0),
@@ -972,9 +1109,13 @@ impl RobotState {
             fallen: AtomicBool::new(false),
             moving: AtomicBool::new(false),
             homed: AtomicBool::new(false),
+            home_recovery: AtomicBool::new(false),
+            home_start: ArcSwapOption::empty(),
+            enable_refusal: ArcSwapOption::empty(),
             sitting: AtomicBool::new(false),
             // In memory until `main` opens the robot's own; tests keep it that way.
             vetbook: vetbook::Book::open(None, env!("CARGO_PKG_VERSION")),
+            startup_control_hz: params.control.hz,
             period_us: params.period().as_micros() as u64,
             min_achieved_hz: params.update_gate.min_achieved_hz,
             stall_periods: params.update_gate.stall_periods,
@@ -1035,6 +1176,11 @@ impl RobotState {
             // string as the reason it rolled a release back — so it has to name the cause.
             let waiting = self.startup_bus_failures.load(Ordering::Relaxed);
             if waiting > 0 {
+                if let Some(status) = self.bus_status.load_full()
+                    && let Some(error) = status.get("error").and_then(serde_json::Value::as_str)
+                {
+                    return degraded(format!("motor bus startup: {error}"));
+                }
                 // Degraded, not unhealthy: an unpowered bench board must not roll back every
                 // release shipped to it. The bus not answering is the same before and after.
                 let after = format!("after {waiting} attempts");
@@ -1211,7 +1357,7 @@ impl RobotState {
         // Restarting motor control mid-stride is how a robot falls over
         // (`updater-design.md` §7.2). A robot that is merely standing, or already down, is
         // safe to interrupt — it is going nowhere either way.
-        if self.moving.load(Ordering::Relaxed) && !self.fallen.load(Ordering::Relaxed) {
+        if self.moving.load(Ordering::Relaxed) {
             return proto::SafeToRestartResult {
                 safe: false,
                 reason: Some("the robot is walking".into()),
@@ -1226,10 +1372,33 @@ impl RobotState {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // Rust ignores SIGPIPE, which turns `robotd ... | head` into a panic.
-    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    // A disconnected optional client/player must never terminate motor control.
+    if let Err(error) = process_safety::ignore_sigpipe() {
+        eprintln!("cannot isolate broken pipes: {error}");
+        return ExitCode::FAILURE;
+    }
 
     let args = Args::parse();
+    if matches!(args.command, Some(Command::DeploymentInfo)) {
+        println!(
+            "{}",
+            serde_json::json!({"build":feetech_commissioning::BUILD, "identity": proto::build_info!(), "source_revision":"931ce978f2efb27c157b7a583ee402793131a0d2", "experimental":true, "api_version":proto::API_VERSION,
+            "official_version":env!("CARGO_PKG_VERSION"),"model_api":2})
+        );
+        return ExitCode::SUCCESS;
+    }
+    if let Some(Command::ValidatePolicy { path }) = &args.command {
+        return match duck_control::policy::validate_and_warm(path) {
+            Ok(()) => {
+                println!("{}", serde_json::json!({"valid":true}));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1239,11 +1408,43 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
+    // Client commands must not replace the running daemon's public identity.
+    // The owning daemon/init publishes it only after acquiring its lock below.
+    if matches!(args.command, Some(Command::BusStatus)) {
+        return feetech_read_only::show(&args.socket).await;
+    }
+    match args.command.as_ref() {
+        Some(Command::Bus { command }) => {
+            return feetech_commissioning::cli(&args.socket, command).await;
+        }
+        Some(Command::EnablePolicy) => {
+            return service_client::call(
+                &args.socket,
+                "robot.enable",
+                serde_json::json!({"on":true}),
+            )
+            .await;
+        }
+        Some(Command::DisablePolicy) => {
+            return service_client::call(
+                &args.socket,
+                "robot.enable",
+                serde_json::json!({"on":false}),
+            )
+            .await;
+        }
+        Some(Command::Relax) => {
+            return service_client::call(&args.socket, "robot.relax", serde_json::json!({})).await;
+        }
+        _ => {}
+    }
+
     let explicit = args.params.is_some();
     let params_path = args
         .params
         .clone()
         .unwrap_or_else(|| PathBuf::from(params::DEFAULT_PATH));
+    tracing::info!(step=1, status="starting", path=%params_path.display(), "startup: read main configuration");
     // At startup as well as on the first edit, so the old edits move to the layer an OS update
     // keeps even on a robot nobody edits. Only where there is a `/var/lib/robot` — on a laptop
     // running the default path there is nothing to adopt into.
@@ -1267,18 +1468,31 @@ async fn main() -> ExitCode {
     let mut params = match Params::load(&params_path, explicit) {
         Ok(params) => params,
         Err(e) => {
-            tracing::error!(error = %e, "bad params");
+            tracing::error!(step=1, status="failed", error = %e, "startup: bad main configuration");
             return ExitCode::FAILURE;
         }
     };
     if let Some(port) = args.port.clone() {
         params.bus.port = port;
     }
-    if args.no_policy {
+    if args.no_policy || args.read_only || args.commissioning {
         params.policy.enabled = false;
+    }
+    if args.read_only || args.commissioning {
+        if args.command.is_some() || params.bus.protocol != params::BusProtocol::Feetech {
+            tracing::error!(
+                "--read-only/--commissioning requires bus.protocol=feetech and no subcommand"
+            );
+            return ExitCode::FAILURE;
+        }
+        params.policy.enabled = false;
+        params.audio.enabled = false;
     }
 
     if let Some(Command::Init { duration }) = args.command {
+        if params.bus.protocol == params::BusProtocol::Feetech {
+            return service_client::call(&args.socket, "robot.init", serde_json::json!({})).await;
+        }
         // init opens the motor bus itself. Keep ownership until the whole ramp returns,
         // so neither a daemon nor another init can join it partway through.
         let _instance_lock = match claim_lock(&args.socket) {
@@ -1307,7 +1521,17 @@ async fn main() -> ExitCode {
     let vetbook_path = args.vetbook.clone().or_else(|| {
         (!args.fake && args.sim.is_none()).then(|| PathBuf::from(vetbook::DEFAULT_PATH))
     });
+    state.deployment_context = std::sync::Mutex::new(selftrained_profile::Context::new(
+        !args.fake && args.sim.is_none(),
+    ));
     state.vetbook = vetbook::Book::open(vetbook_path, env!("CARGO_PKG_VERSION"));
+
+    state
+        .read_only
+        .store(args.read_only || args.commissioning, Ordering::Relaxed);
+    state
+        .commissioning
+        .store(args.commissioning, Ordering::Relaxed);
     let state = Arc::new(state);
 
     if args.unhealthy {
@@ -1320,7 +1544,7 @@ async fn main() -> ExitCode {
     let intents = Arc::new(Intents::new());
     // Where the duck on its own starts; `robot.autonomous` (an NFC tag, `robotctl autonomous`)
     // changes it until the next boot.
-    intents.set_autonomous(params.autonomous.enabled);
+    intents.set_autonomous(params.autonomous.enabled && ControlFeatures::of(&state).autonomous);
 
     start_head_imu(&state, &params, args.fake || args.sim.is_some());
 
@@ -1363,6 +1587,7 @@ async fn main() -> ExitCode {
         }
     });
 
+    state.startup_step(1, "success", "配置读取、实例锁、IPC socket、控制线程已启动");
     let serving = serve(
         Arc::clone(&state),
         Arc::clone(&intents),
@@ -1377,7 +1602,11 @@ async fn main() -> ExitCode {
                 code = ExitCode::FAILURE;
             }
         }
-        _ = shutdown() => tracing::info!("shutting down"),
+        signal = shutdown() => tracing::warn!(signal, "service shutdown requested"),
+        _ = state.control_exited.notified() => {
+            state.startup_step(1, "failed", "控制线程意外结束；主服务退出并交由 systemd 恢复，具体原因见前一条日志");
+            code = ExitCode::FAILURE;
+        }
     }
 
     // Ask the loop to stop and let it finish the tick it is in, rather than aborting
@@ -1400,20 +1629,25 @@ fn run_init(params: &Params, duration: Duration) -> ExitCode {
     // The same open as the daemon's, replacement adoption included: `init` is what someone
     // reaches for right after a motor swap, and it must not be the one path that refuses the
     // new servo.
+    if params.bus.protocol == params::BusProtocol::Feetech {
+        return ExitCode::FAILURE;
+    }
     let mut adopted = None;
     let opened = open_bus(
         &params.bus,
         params.board.version,
+        None,
         0,
         &mut Vec::new(),
         &mut adopted,
+        None,
     );
     // The daemon is stopped while `init` runs — it holds the same lock — so the book is this
     // process's to write.
     if let Some(id) = adopted {
         vetbook::Book::load(Some(PathBuf::from(vetbook::DEFAULT_PATH))).adopted(id);
     }
-    let Some(mut io) = opened else {
+    let Some(BusIo::Dynamixel(mut io)) = opened else {
         return ExitCode::FAILURE;
     };
     if let Err(e) = io.set_torque(true) {
@@ -1433,7 +1667,11 @@ fn run_init(params: &Params, duration: Duration) -> ExitCode {
         tracing::error!(error = %e, gain = params.policy.gain, "cannot set the position gain");
         return ExitCode::FAILURE;
     }
-    if let Err(e) = io.interpolate_to(&DEFAULT_POSITION, duration, Duration::from_millis(20)) {
+    if let Err(e) = io.interpolate_to(
+        &duck_control::deployment::home(),
+        duration,
+        Duration::from_millis(20),
+    ) {
         tracing::error!(error = %e, "interpolation to the home pose failed");
         return ExitCode::FAILURE;
     }
@@ -1464,6 +1702,8 @@ fn spawn_control_thread(
     let fake = args.fake;
     let sim = args.sim.clone();
     let bus = params.bus.clone();
+    let read_only = args.read_only;
+    let commissioning = args.commissioning;
     let params = params.clone();
     // So a reload can re-read `[policy]` without a restart. The path rather than the loaded
     // params, because the point is to pick up what has been written since.
@@ -1472,9 +1712,18 @@ fn spawn_control_thread(
         .clone()
         .unwrap_or_else(|| PathBuf::from(params::DEFAULT_PATH));
 
+    if !fake && sim.is_none() && !read_only && bus.protocol == params::BusProtocol::Feetech {
+        state.bus_status.store(Some(crate::CachedBusReport::shared(serde_json::json!({
+            "build":feetech_commissioning::BUILD,
+            "mode":if commissioning { "commissioning" } else { "motion" },
+            "phase":"configuring_bus","port":bus.port,"configured_imu_profile":bus.imu_profile.label()
+        }))));
+    }
+
     std::thread::Builder::new()
         .name("control".into())
         .spawn(move || {
+            let _exit = ControlThreadExit(Arc::clone(&state.control_exited));
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
@@ -1486,10 +1735,75 @@ fn spawn_control_thread(
                 }
             };
 
+            // A trunk IMU module is read by a thread of its own, started once here, so that
+            // commissioning, read-only and every startup retry share one reader and one lock on
+            // the device. `None` for the bus board, and for `--fake` and `--sim`.
+            let host_imu = if fake || sim.is_some() {
+                None
+            } else {
+                match trunk_imu_i2c::spawn_for(&params.trunk_imu) {
+                    None => None,
+                    Some(Ok(reader)) => {
+                        // What a BNO08x publishes is the one thing here that changes the
+                        // gravity the policy sees, so it is in the line that names the source.
+                        let fusion = (reader.kind() == TrunkImuKind::Bno08x)
+                            .then(|| params.trunk_imu.bno08x_fusion.label());
+                        let raw_log = fusion
+                            .and(params.trunk_imu.bno08x_raw_log_path())
+                            .unwrap_or("-");
+                        tracing::warn!(
+                            source = reader.kind().label(),
+                            device = %params.trunk_imu.i2c_device,
+                            address = params.trunk_imu.i2c_address,
+                            bno08x_fusion = fusion.unwrap_or("-"),
+                            bno08x_raw_log = raw_log,
+                            "trunk IMU is a module on I2C; ID 200 is not read"
+                        );
+                        Some(reader)
+                    }
+                    Some(Err(e)) => {
+                        tracing::error!(error = %e, "cannot start the trunk IMU reader");
+                        return;
+                    }
+                }
+            };
+            let host = host_imu.as_ref().map(|reader| reader as &dyn HostImu);
+
+            if commissioning {
+                let calibration_path =
+                    params
+                        .bus
+                        .feetech_calibration
+                        .as_deref()
+                        .unwrap_or_else(|| {
+                            std::path::Path::new("/etc/robot/feetech-ft5/hd1910-calibration.toml")
+                        });
+                runtime.block_on(feetech_commissioning::run(
+                    &params.bus.port,
+                    params.bus.imu_protocol.label(),
+                    params.bus.imu_profile.label(),
+                    &state,
+                    period,
+                    calibration_path,
+                    host,
+                ));
+                return;
+            }
+            if read_only {
+                runtime.block_on(feetech_read_only::run(
+                    &params.bus.port,
+                    params.bus.imu_protocol.label(),
+                    params.bus.imu_profile.label(),
+                    &state,
+                    period,
+                    host,
+                ));
+                return;
+            }
             if fake {
                 tracing::warn!("--fake: no bus, no robot");
                 runtime.block_on(control_loop(
-                    FakeIo::at(DEFAULT_POSITION),
+                    FakeIo::at(duck_control::deployment::home()),
                     state,
                     intents,
                     params,
@@ -1528,7 +1842,7 @@ fn spawn_control_thread(
                 // The voice works while the bus does not: a robot waiting on unplugged servos
                 // still quacks. Stopped before the loop starts, which then owns the speaker.
                 let waiting_voice = WaitingVoice::start(&params, Arc::clone(&intents));
-                let io = open_bus_waiting(&bus, &state).await;
+                let io = open_bus_waiting(&bus, host_imu.as_ref(), &state).await;
                 drop(waiting_voice);
                 if let Some(io) = io {
                     control_loop(io, state, intents, params, params_path, period, poweroff).await;
@@ -1601,9 +1915,85 @@ impl Drop for WaitingVoice {
     }
 }
 
+struct ControlThreadExit(Arc<tokio::sync::Notify>);
+impl Drop for ControlThreadExit {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+impl RobotState {
+    fn publish_startup_native(
+        &self,
+        mut report: serde_json::Value,
+        native: Option<duck_control::feetech_snapshot::Snapshot>,
+    ) {
+        if let Some(native) = native {
+            let mut value =
+                serde_json::to_value(native.metadata.as_ref()).expect("native metadata");
+            value.as_object_mut().unwrap().extend(
+                serde_json::to_value(&native.dynamic)
+                    .expect("native diagnostics")
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            value["hd1910"] = serde_json::to_value(&native.hd1910).expect("native registers");
+            report["configured_imu_profile"] =
+                serde_json::json!(native.metadata.configured_imu_profile);
+            self.publish_startup_native_report(
+                report,
+                value,
+                native.dynamic.servo_observations,
+                native.dynamic.imu_observation,
+            );
+        } else {
+            self.bus_status
+                .store(Some(crate::CachedBusReport::shared(report)));
+        }
+    }
+
+    fn publish_startup_native_report(
+        &self,
+        mut report: serde_json::Value,
+        native: serde_json::Value,
+        observations: duck_control::feetech::observations::Snapshot,
+        imu_observation: Option<duck_control::feetech::imu_observation::Snapshot>,
+    ) {
+        report["native"] = native;
+        self.bus_status.store(Some(Arc::new(CachedBusReport {
+            value: report,
+            cached_at: Instant::now(),
+            servo_observations: Some(observations),
+            imu_observation,
+        })));
+    }
+
+    fn startup_step(&self, step: u8, status: &str, detail: &str) {
+        let detail = if status == "waiting" {
+            detail.split("; request_sent=").next().unwrap_or(detail)
+        } else {
+            detail
+        };
+        let row = serde_json::json!({"status":status,"detail":detail});
+        let key = step.to_string();
+        let changed = self.startup.send_if_modified(|report| {
+            if report["steps"][&key] == row {
+                return false;
+            }
+            report["steps"][&key] = row;
+            report["build"] = serde_json::json!(feetech_commissioning::BUILD);
+            true
+        });
+        if changed {
+            tracing::info!(step, status, detail, "startup status");
+        }
+    }
+}
+
 /// The real bus on the board; a fake elsewhere, so `open_bus_waiting` has one signature.
 #[cfg(target_os = "linux")]
-type BusIo = duck_control::bus::DynamixelIo;
+type BusIo = duck_control::hardware::HardwareIo;
 #[cfg(not(target_os = "linux"))]
 type BusIo = FakeIo;
 
@@ -1655,23 +2045,50 @@ fn take_census<T: RobotIo>(safety: &mut duck_control::safety::Safety<T>, state: 
 /// one to abandon the control loop over.
 ///
 /// Returns `None` only if shutdown is requested while waiting.
-async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo> {
+///
+/// `host_imu` is the trunk IMU module's reader, when `[trunk_imu]` names one: each attempt hands
+/// the I/O a clone, so the reader (and its lock on the device) outlives failed attempts and
+/// belongs to whichever attempt succeeds.
+async fn open_bus_waiting(
+    bus: &params::Bus,
+    host_imu: Option<&trunk_imu_i2c::TrunkImuReader>,
+    state: &RobotState,
+) -> Option<BusIo> {
     let mut attempt = 0u32;
-
+    state.startup_step(
+        2,
+        "starting",
+        "读取保存标定、打开串口、关闭并确认扭矩、初始化 IMU",
+    );
     while !state.shutdown.load(Ordering::Relaxed) {
         // Logging lives in `open_bus`, which is chatty by design on the first attempt and
         // quiet thereafter — a board waiting overnight must not fill the journal.
         let mut missing = Vec::new();
         let mut imu_missing = false;
         let mut adopted = None;
-        let opened = open_bus(bus, state.board, attempt, &mut missing, &mut adopted);
+        let opened = open_bus(
+            bus,
+            state.board,
+            host_imu,
+            attempt,
+            &mut missing,
+            &mut adopted,
+            Some(state),
+        );
         // Written down whether or not the rest of the bring-up works: the servo is in the joint
         // now, flashed to its ID, and the next attempt will not see it as new.
         if let Some(id) = adopted {
             state.vetbook.adopted(id);
         }
         if let Some(mut io) = opened {
-            match imu_answers(&mut io, attempt) {
+            #[cfg(target_os = "linux")]
+            let answer = match &mut io {
+                BusIo::Dynamixel(io) => imu_answers(io, attempt),
+                BusIo::Feetech(_) => Some(true),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let answer = imu_answers(&mut io, attempt);
+            match answer {
                 Some(true) => {
                     state.startup_bus_failures.store(0, Ordering::Relaxed);
                     state.bus_missing.store(Arc::new(Vec::new()));
@@ -1690,14 +2107,13 @@ async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo
         state.bus_missing.store(Arc::new(missing));
         state.imu_missing.store(imu_missing, Ordering::Relaxed);
         state.startup_bus_failures.store(attempt, Ordering::Relaxed);
-
-        // Nothing to retry on a platform that has no bus at all.
         if !cfg!(target_os = "linux") {
             return None;
         }
+        // The existing official startup wait owns this retry, with no helper,
+        // acknowledgement, configuration copy, cold-reopen pass or extra timer.
         tokio::time::sleep(STARTUP_RETRY_INTERVAL).await;
     }
-
     None
 }
 
@@ -1734,13 +2150,114 @@ fn impact_guard(bus: &params::Bus) -> duck_control::model::ImpactGuard {
 fn open_bus(
     bus: &params::Bus,
     board: robotd_params::board::Board,
+    host_imu: Option<&trunk_imu_i2c::TrunkImuReader>,
     attempt: u32,
     missing: &mut Vec<u8>,
     adopted: &mut Option<u8>,
+    state: Option<&RobotState>,
 ) -> Option<BusIo> {
     // First attempt and every thirtieth — about one line per 30 s while waiting.
     let loud = attempt == 0 || attempt.is_multiple_of(STARTUP_READ_LOG_EVERY);
     let port = bus.port.as_str();
+
+    if bus.protocol == params::BusProtocol::Feetech {
+        let mut diagnostic_native = None;
+        let mut open = || -> Result<_, Box<dyn std::error::Error>> {
+            let path = bus.feetech_calibration.as_ref().ok_or(
+                "Feetech motion requires a calibration file; start --commissioning to capture it through robotd"
+            )?;
+            let calibration: duck_control::feetech::Calibration =
+                toml::from_str(&std::fs::read_to_string(path)?)?;
+            let kind = host_imu.map_or(TrunkImuKind::Bus, |reader| reader.kind());
+            if let Some(state) = state {
+                let mut report =
+                    feetech_commissioning::calibration_status(&calibration, path, kind);
+                report["configured_imu_profile"] = serde_json::json!(bus.imu_profile.label());
+                state.bus_calibration.store(Some(Arc::new(report)));
+            }
+            if let Err(problem) = calibration.validate_motion_for(kind) {
+                // An uncommissioned but structurally valid configuration still names
+                // the sole UART. Preserve the motion refusal and collect reads only.
+                if host_imu.is_none() && calibration.validate().is_ok() {
+                    diagnostic_native = (|| -> Result<_, Box<dyn std::error::Error>> {
+                        let mut raw = duck_control::feetech::Bus::open(port)?;
+                        raw.set_imu_protocol(bus.imu_protocol.label())?;
+                        raw.set_imu_profile(bus.imu_profile.label())?;
+                        let mut io = duck_control::feetech::FeetechIo::for_startup(
+                            raw,
+                            calibration.clone(),
+                        )?;
+                        io.observe_startup_imu();
+                        Ok(io.feetech_snapshot())
+                    })()
+                    .ok()
+                    .flatten();
+                }
+                return Err(problem.into());
+            }
+            // Optional servo P/D/torque limit (servo-test-parameters.json), read before the
+            // bus is opened: a bad file stops motion startup without touching the servos.
+            let servo_test = duck_control::hd1910_test::load(path)?;
+            let mut raw = duck_control::feetech::Bus::open(port)?;
+            raw.set_imu_protocol(bus.imu_protocol.label())?;
+            raw.set_imu_profile(bus.imu_profile.label())?;
+            let mut io = match host_imu {
+                Some(reader) => duck_control::feetech::FeetechIo::for_startup_with_imu(
+                    raw,
+                    calibration.clone(),
+                    Box::new(reader.clone()),
+                )?,
+                None => duck_control::feetech::FeetechIo::for_startup(raw, calibration.clone())?,
+            };
+            io.set_servo_test(servo_test);
+            let initialized = (|| -> Result<(), Box<dyn std::error::Error>> {
+                io.confirm_startup_limp()?;
+                if let Some(state) = state {
+                    let report = feetech_commissioning::calibration_status_for_bus(
+                        &calibration,
+                        path,
+                        kind,
+                        &io.bus,
+                    );
+                    state.bus_calibration.store(Some(Arc::new(report)));
+                }
+                if kind == TrunkImuKind::Bus {
+                    calibration.validate_bus_mount_for(
+                        io.bus.imu_board().protocol(),
+                        io.bus.imu_profile(),
+                    )?;
+                }
+                Ok(())
+            })();
+            if initialized.is_err() {
+                io.observe_startup_imu();
+            }
+            diagnostic_native = io.feetech_snapshot();
+            initialized?;
+            Ok(io)
+        };
+        return match open() {
+            Ok(io) => {
+                tracing::warn!(
+                    "native Feetech selected; startup torque OFF confirmed; init/enable remains explicit"
+                );
+                Some(BusIo::Feetech(io))
+            }
+            Err(e) => {
+                if let Some(state) = state {
+                    state.startup_step(2, "waiting", &e.to_string());
+                    state.publish_startup_native(serde_json::json!({
+                        "build":feetech_commissioning::BUILD,"mode":"motion",
+                        "phase":"waiting_for_bus","port":port,"configured_imu_profile":bus.imu_profile.label(),"error":e.to_string()
+                    }), diagnostic_native);
+                }
+                if loud {
+                    tracing::warn!(error = %e, port, attempt, "hardware initialization waiting");
+                }
+                None
+            }
+        };
+    }
 
     let mut io = match duck_control::bus::DynamixelIo::open(port, bus.fast_sync_read) {
         Ok(io) => io,
@@ -1785,7 +2302,7 @@ fn open_bus(
             return None;
         }
     }
-    Some(io)
+    Some(BusIo::Dynamixel(io))
 }
 
 /// Does the IMU board answer, now that every servo has?
@@ -1797,7 +2314,7 @@ fn open_bus(
 ///
 /// `None` when the ping could not be made at all, which says nothing about the board.
 #[cfg(target_os = "linux")]
-fn imu_answers(io: &mut BusIo, attempt: u32) -> Option<bool> {
+fn imu_answers(io: &mut duck_control::bus::DynamixelIo, attempt: u32) -> Option<bool> {
     let loud = attempt == 0 || attempt.is_multiple_of(STARTUP_READ_LOG_EVERY);
     let id = duck_control::model::IMU_DXL_ID;
     match io.imu_answers() {
@@ -1838,7 +2355,7 @@ fn imu_answers(_io: &mut BusIo, _attempt: u32) -> Option<bool> {
 /// cannot be told apart and is left to a human.
 #[cfg(target_os = "linux")]
 fn adopt_missing_servo(
-    io: &mut BusIo,
+    io: &mut duck_control::bus::DynamixelIo,
     loud: bool,
     silent: &mut Vec<u8>,
     adopted: &mut Option<u8>,
@@ -1902,15 +2419,17 @@ fn adopt_missing_servo(
 fn open_bus(
     _bus: &params::Bus,
     _board: robotd_params::board::Board,
+    _host_imu: Option<&trunk_imu_i2c::TrunkImuReader>,
     _attempt: u32,
     _missing: &mut Vec<u8>,
     _adopted: &mut Option<u8>,
+    _state: Option<&RobotState>,
 ) -> Option<BusIo> {
     tracing::error!("no bus on this platform; use --fake");
     None
 }
 
-/// How long to wait between attempts to read the startup pose.
+/// Backoff after a failed startup read or incomplete joint feedback.
 ///
 /// A second, not a control period: the read itself already carries a 30 ms bus timeout, and
 /// a board waiting for someone to switch servo power on is not in a hurry. Fast enough that
@@ -2000,11 +2519,18 @@ struct RestRamp {
     /// The gain the sit was running at, kept through the ramp and the hold.
     gain: u16,
     since: Instant,
+    /// Feetech: no rest pose. [`duck_control::REST_POSITION`] was measured on the official
+    /// robot's servos and has never been tried on HD-1910s, so, as control.48 did, the end of the
+    /// sit is the end: the seat is held for this one tick and torque goes on the next.
+    feetech: bool,
 }
 
 impl RestRamp {
     /// This tick's target: along the ramp, then the rest pose itself for the hold.
     fn target(&self, now: Instant) -> [f64; NUM_JOINTS] {
+        if self.feetech {
+            return self.from;
+        }
         let t = (now.duration_since(self.since).as_secs_f64() / REST_RAMP.as_secs_f64()).min(1.0);
         let mut target = [0.0; NUM_JOINTS];
         for (i, slot) in target.iter_mut().enumerate() {
@@ -2013,9 +2539,9 @@ impl RestRamp {
         target
     }
 
-    /// Ramped and held: torque can go.
+    /// Ramped and held: torque can go. Feetech has neither ramp nor hold.
     fn done(&self, now: Instant) -> bool {
-        now.duration_since(self.since) >= REST_RAMP + REST_HOLD
+        self.feetech || now.duration_since(self.since) >= REST_RAMP + REST_HOLD
     }
 }
 
@@ -2053,11 +2579,46 @@ async fn adopt_startup_pose<T: RobotIo>(
     period: Duration,
 ) -> Option<[f64; NUM_JOINTS]> {
     let mut attempt = 0u32;
+    // The decoder needs 25 accepted samples. One-second fault backoff between
+    // good reads would turn that confirmation into 24 seconds of startup delay.
+    // Only this initial, bounded burst uses the existing control period; invalid
+    // quaternion data cannot keep an unready robot polling at 50 Hz forever.
+    let mut imu_confirmation_reads = duck_control::imu::SFLP_READY_SAMPLES.saturating_sub(1);
 
     while !state.shutdown.load(Ordering::Relaxed) {
         match safety.read() {
             Ok(sensors) => {
+                if let Some(status) = safety.feetech_control_status() {
+                    if !status.all_joints_fresh || status.joints_held {
+                        publish_startup_bus_wait(safety, state, "waiting for fresh joint feedback");
+                        state.startup_step(2, "waiting", "等待全部关节的新鲜反馈；未发送目标");
+                        tokio::time::sleep(STARTUP_RETRY_INTERVAL).await;
+                        continue;
+                    }
+                    if !status.imu_ready {
+                        publish_startup_bus_wait(safety, state, "waiting for IMU readiness");
+                        let delay = if imu_confirmation_reads > 0 {
+                            imu_confirmation_reads -= 1;
+                            state.startup_step(
+                                2,
+                                "waiting",
+                                "关节反馈已有效；确认 IMU 融合就绪；未发送目标",
+                            );
+                            period
+                        } else {
+                            state.startup_step(
+                                2,
+                                "waiting",
+                                "关节反馈已有效；IMU 仍未就绪，按原间隔等待；未发送目标",
+                            );
+                            STARTUP_RETRY_INTERVAL
+                        };
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                }
                 state.startup_bus_failures.store(0, Ordering::Relaxed);
+                state.startup_step(2, "success", "第一份有效关节与 IMU 反馈已读取");
                 if attempt > 0 {
                     // Only worth a line if it had to wait — otherwise "control loop running"
                     // below already says everything, and this would just double it.
@@ -2074,6 +2635,8 @@ async fn adopt_startup_pose<T: RobotIo>(
                 // Published before sleeping, so `robot.health` can name the cause on the
                 // very first failure rather than after the first log line.
                 state.startup_bus_failures.store(attempt, Ordering::Relaxed);
+                state.startup_step(2, "waiting", &e.to_string());
+                publish_startup_bus_wait(safety, state, &e.to_string());
                 if attempt == 1 || attempt.is_multiple_of(STARTUP_READ_LOG_EVERY) {
                     tracing::warn!(
                         error = %e,
@@ -2087,6 +2650,20 @@ async fn adopt_startup_pose<T: RobotIo>(
     }
 
     None
+}
+
+fn publish_startup_bus_wait<T: RobotIo>(safety: &Safety<T>, state: &RobotState, error: &str) {
+    state.publish_startup_native(
+        serde_json::json!({
+            "build":feetech_commissioning::BUILD,"mode":"motion",
+            "phase":"waiting_for_bus","error":error,
+        }),
+        safety.feetech_snapshot(),
+    );
+}
+
+fn wants_walking_scale(twist: [f64; 3], body_active: bool) -> bool {
+    !body_active && twist.iter().any(|v| v.abs() > 1e-6)
 }
 
 /// The tick.
@@ -2217,6 +2794,7 @@ fn candidate_params(
     current: &params::PolicyParams,
     params_path: &std::path::Path,
     slot_errors: &mut SlotErrors,
+    feetech: bool,
 ) -> Option<params::PolicyParams> {
     let mut candidate = current.clone();
     match change {
@@ -2241,7 +2819,9 @@ fn candidate_params(
                 candidate.mode = mode;
                 // A file may name a skill this board cannot load; the same check startup runs
                 // drops it and reports degraded rather than failing.
-                drop_unloadable_overrides(&mut candidate, slot_errors);
+                if !feetech {
+                    drop_unloadable_overrides(&mut candidate, slot_errors);
+                }
             }
             Err(e) => {
                 tracing::error!(
@@ -2253,19 +2833,51 @@ fn candidate_params(
             }
         },
     }
+    if feetech
+        && candidate
+            .walk
+            .as_deref()
+            .is_none_or(params::is_none_sentinel)
+    {
+        tracing::error!(
+            "Feetech policy change needs an explicit exported walk model; preserving the running controller"
+        );
+        return None;
+    }
     Some(candidate)
 }
 
+fn resolve_runtime_policy(
+    cfg: params::ResolvedPolicy,
+    code: u8,
+    feetech: bool,
+) -> params::ResolvedPolicy {
+    if feetech {
+        roller::resolved(cfg, code)
+    } else {
+        cfg
+    }
+}
+
+#[cfg(test)]
 fn try_controller(
     policy_cfg: &params::ResolvedPolicy,
     limp_fall: bool,
+) -> Result<Option<Controller>, PolicyError> {
+    try_controller_for(policy_cfg, limp_fall, None)
+}
+
+fn try_controller_for(
+    policy_cfg: &params::ResolvedPolicy,
+    limp_fall: bool,
+    state: Option<&RobotState>,
 ) -> Result<Option<Controller>, PolicyError> {
     if !policy_cfg.enabled {
         tracing::warn!("policy disabled; holding the startup pose");
         return Ok(None);
     }
     {
-        let tuning = Tuning {
+        let mut tuning = Tuning {
             action_scale: policy_cfg.action_scale,
             standing_action_scale: policy_cfg.standing_action_scale,
             standing_gain_ratio: policy_cfg.standing_gain_ratio,
@@ -2297,12 +2909,20 @@ fn try_controller(
         };
         match Policy::load(&paths, DEFAULT_STANDING_THRESHOLD) {
             Ok(mut policy) => {
+                if let Some(state) = state.filter(|state| state.feetech) {
+                    let mut context = state
+                        .deployment_context
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    tuning.gain = context
+                        .accept(&policy, policy_cfg)
+                        .map_err(PolicyError::Inference)?;
+                }
                 // Roller mode has no standing network — command magnitude stops selecting
                 // it. Nothing else reserves it: limp-fall hands back by *letting* the
                 // standing network be selected, which is what stands the robot up.
-                if policy_cfg.mode == Mode::Roller {
-                    policy.set_standing_disabled(true);
-                }
+                // Zero twist continues walking; the stand slot is reserved for fallen recovery.
+                policy.set_standing_disabled(policy_cfg.mode == params::Mode::Roller || limp_fall);
                 tracing::warn!(
                     mode = policy_cfg.mode.as_str(),
                     walk = %policy_cfg.walk.display(),
@@ -2314,11 +2934,27 @@ fn try_controller(
                     limp_fall,
                     "policy loaded"
                 );
-                Ok(Some(Controller::new(policy, tuning, skills)))
+                let controller = Controller::new(policy, tuning, skills);
+                Ok(Some(controller))
             }
             Err(e) => Err(e),
         }
     }
+}
+
+/// Revalidate the candidate's cheap profile against the running startup configuration,
+/// then load and validate the exact retained model contracts. Neither check clears an error.
+fn try_controller_for_candidate(
+    candidate: &params::PolicyParams,
+    cfg: &params::ResolvedPolicy,
+    limp_fall: bool,
+    state: &RobotState,
+) -> Result<Option<Controller>, PolicyError> {
+    if state.feetech {
+        selftrained_profile::validate_policy(candidate, state.startup_control_hz)
+            .map_err(PolicyError::Inference)?;
+    }
+    try_controller_for(cfg, limp_fall, Some(state))
 }
 
 /// How many times the torque cut on the way to a power-off is tried before giving up.
@@ -2353,7 +2989,7 @@ fn cut_torque_before_poweroff<T: RobotIo>(safety: &mut Safety<T>) {
 /// Both callers are places where that costs nothing: a robot holding the home pose, or one with
 /// no torque at all.
 fn load_mode(
-    target: Mode,
+    target_code: u8,
     policy_params: &mut params::PolicyParams,
     policy_cfg: &mut params::ResolvedPolicy,
     controller: &mut Option<Controller>,
@@ -2361,14 +2997,53 @@ fn load_mode(
     state: &RobotState,
     slot_errors: &SlotErrors,
 ) {
-    policy_params.mode = target;
-    let cfg = policy_params.resolved();
+    let target = mode_of(target_code);
+    let mut candidate = policy_params.clone();
+    candidate.mode = target;
+    let cfg = resolve_runtime_policy(candidate.resolved(), target_code, state.feetech);
+    if !state.feetech {
+        *policy_params = candidate;
+        state.policy_error.store(None);
+        *controller = build_controller(&cfg, limp_fall, state);
+        state.policies.store(Arc::new(PolicyNames::of(&cfg)));
+        state.mode.store(mode_code(target), Ordering::Relaxed);
+        state
+            .policy_slots
+            .store(Arc::new(slot_report(policy_params, &cfg, slot_errors)));
+        *policy_cfg = cfg;
+        return;
+    }
+    // A rejected or non-loadable roller model must never discard the working Walk
+    // controller. No new mode is published before all networks are ready.
+    let built = match try_controller_for_candidate(&candidate, &cfg, limp_fall, state) {
+        Ok(Some(controller)) => Some(controller),
+        Ok(None) if !state.feetech => None,
+        Ok(None) => {
+            tracing::error!(
+                mode = target.as_str(),
+                "mode switch refused: no policy controller loaded"
+            );
+            return;
+        }
+        Err(error) => {
+            tracing::error!(mode = target.as_str(), error = %error,
+                "mode switch failed: preserving previous controller and mode");
+            state
+                .policy_change_error
+                .store(Some(Arc::new(error.to_string())));
+            return;
+        }
+    };
+    *controller = built;
+    *policy_params = candidate;
+    // This replacement passed both the current profile and retained-contract checks.
+    state.deployment_error.store(None);
     state.policy_error.store(None);
-    *controller = build_controller(&cfg, limp_fall, state);
+    state.policy_change_error.store(None);
     // Published together with the mode, and only after the load: a client that reads
     // `robot.mode` and gets the new one must not then be told the old mode's networks.
     state.policies.store(Arc::new(PolicyNames::of(&cfg)));
-    state.mode.store(mode_code(target), Ordering::Relaxed);
+    state.mode.store(target_code, Ordering::Relaxed);
     state
         .policy_slots
         .store(Arc::new(slot_report(policy_params, &cfg, slot_errors)));
@@ -2390,11 +3065,14 @@ fn build_controller(
     limp_fall: bool,
     state: &RobotState,
 ) -> Option<Controller> {
-    match try_controller(policy_cfg, limp_fall) {
+    match try_controller_for(policy_cfg, limp_fall, Some(state)) {
         Ok(controller) => controller,
         Err(e) => {
             tracing::error!(error = %e, "policy unavailable; holding the pose");
             state.policy_error.store(Some(Arc::new(e.to_string())));
+            if state.feetech {
+                state.deployment_error.store(Some(Arc::new(e.to_string())));
+            }
             None
         }
     }
@@ -2404,7 +3082,7 @@ async fn control_loop<T: RobotIo>(
     io: T,
     state: Arc<RobotState>,
     intents: Arc<Intents>,
-    params: Params,
+    mut params: Params,
     // Where `[policy]` is re-read from on a reload, so adding a skill needs no restart.
     params_path: PathBuf,
     period: Duration,
@@ -2413,37 +3091,60 @@ async fn control_loop<T: RobotIo>(
     // Owned rather than borrowed from `params`, because neither the mode nor the slots stay
     // what the file said: `robot.setMode` replaces the mode, `robot.loadPolicy` replaces one
     // slot, and the line below drops any override this board cannot actually load.
-    let mut policy_params = params.policy.clone();
-    // Slots running their default because an override would not load. Empty on nearly every
-    // robot; anything in it makes health degraded and shows up in `robot.policies`.
-    let mut slot_errors = SlotErrors::default();
-    drop_unloadable_overrides(&mut policy_params, &mut slot_errors);
-    // `mut` because a mode switch replaces it: the resolved policy *is* the mode, once the
-    // per-mode defaults have been applied.
-    let mut policy_cfg = policy_params.resolved();
-    // Republished, because `RobotState::new` built both from the file and the check above may
-    // have dropped an override since. A client that asks before the first tick gets what this
-    // loop is actually going to load, not what the file asked for.
-    state.policies.store(Arc::new(PolicyNames::of(&policy_cfg)));
-    state.policy_slots.store(Arc::new(slot_report(
-        &policy_params,
-        &policy_cfg,
-        &slot_errors,
-    )));
+    let feetech = params.bus.protocol == params::BusProtocol::Feetech;
+    let initial_cfg = resolve_runtime_policy(
+        params.policy.resolved(),
+        mode_code(params.policy.mode),
+        feetech,
+    );
     let mut safety = Safety::new(
         io,
         SafetyConfig {
             fall_gravity_z: params.safety.fall_gravity_z,
             fall_debounce: Duration::from_millis(params.safety.fall_debounce_ms),
             deadman: Duration::from_millis(params.safety.deadman_ms),
-            gain_running: policy_cfg.gain,
+            gain_running: initial_cfg.gain,
             gain_limp: params.safety.gain_limp,
         },
     );
-
-    let Some(mut hold) = adopt_startup_pose(&mut safety, &state, period).await else {
-        return;
+    state.startup_step(2, "waiting", "等待第一份有效关节与 IMU 反馈；未发送目标");
+    let mut startup_pose_ready = !feetech;
+    let mut hold = if feetech {
+        DEFAULT_POSITION
+    } else {
+        let Some(pose) = adopt_startup_pose(&mut safety, &state, period).await else {
+            return;
+        };
+        state.startup_step(2, "success", "硬件初始化与第一份有效反馈完成");
+        pose
     };
+    state.startup_step(3, "starting", "加载随包模型配置与推理运行时");
+    let profile_error = selftrained_profile::configure(&mut params, !feetech).err();
+    state
+        .deployment_error
+        .store(profile_error.as_ref().map(|s| Arc::new(s.clone())));
+    let mut policy_params = params.policy.clone();
+    let mut slot_errors = SlotErrors::default();
+    // Contract errors disable model actions, not hardware sampling or IPC.
+    if let Some(reason) = &profile_error {
+        state.policy_error.store(Some(Arc::new(reason.clone())));
+        state.startup_step(3, "failed", reason);
+    } else {
+        if !feetech {
+            drop_unloadable_overrides(&mut policy_params, &mut slot_errors);
+        }
+    }
+    let mut policy_cfg = resolve_runtime_policy(
+        policy_params.resolved(),
+        mode_code(policy_params.mode),
+        feetech,
+    );
+    state.policies.store(Arc::new(PolicyNames::of(&policy_cfg)));
+    state.policy_slots.store(Arc::new(slot_report(
+        &policy_params,
+        &policy_cfg,
+        &slot_errors,
+    )));
 
     // A robot powered on sitting comes up the same way as one whose torque was cut: the first
     // Start ramps it slowly to the home pose and holds, the second hands it to the policy. It
@@ -2452,7 +3153,24 @@ async fn control_loop<T: RobotIo>(
     // different from every other bring-up.
 
     // Loaded once here and again on a mode switch — see `build_controller`.
-    let mut controller = build_controller(&policy_cfg, params.safety.limp_fall, &state);
+    let mut controller = if profile_error.is_some() {
+        None
+    } else {
+        build_controller(&policy_cfg, params.safety.limp_fall, &state)
+    };
+    if let Some(reason) = state.policy_error.load_full() {
+        state.startup_step(3, "failed", reason.as_str());
+    } else {
+        state.startup_step(
+            3,
+            "success",
+            if controller.is_some() {
+                "随包模型可用"
+            } else {
+                "策略按配置关闭"
+            },
+        );
+    }
 
     // The vet book's tally for this process, and what each servo says it is. Read once, here,
     // before the loop has a deadline to keep: a servo is not going to change model mid-run.
@@ -2488,8 +3206,12 @@ async fn control_loop<T: RobotIo>(
         driving = controller.is_some(),
         "control loop running"
     );
+    if feetech {
+        state.bus_status.store(Some(crate::CachedBusReport::shared(serde_json::json!({"build":feetech_commissioning::BUILD,"mode":"motion","phase":"configuring_bus"}))));
+    }
+    state.startup_step(4, "starting", "等待首个 50 Hz 控制周期完成");
 
-    let mut ticker = tokio::time::interval(period);
+    let mut ticker = control_ticker(period);
     // `Skip`, not `Burst` and not `Delay`.
     //
     // `Burst` replays a backlog back to back, stacking motor commands — clearly wrong. But
@@ -2504,7 +3226,6 @@ async fn control_loop<T: RobotIo>(
     //
     // `Skip` keeps the original schedule and drops missed ticks, which is what a control
     // loop wants: no backlog, no drift.
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut window_start = Instant::now();
     let mut window_ticks = 0u64;
@@ -2521,10 +3242,15 @@ async fn control_loop<T: RobotIo>(
     // Whether this enable has had its posture check — see `posture`. Once per enable, so a bus
     // hiccup that pauses the driving for a few ticks does not re-judge a robot mid-stride.
     let mut posture_checked = false;
+    let mut home_recovery = false;
+    let mut home_start_guard = home_start::Guard::default();
+    let mut policy_enable_latched = false;
+    let mut policy_enable_generation = 0;
     let mut bringup = Bringup::Limp;
     // A mode switch in flight: the mode to end up in, once the robot is home. `None` the rest of
     // the time, which is nearly always.
-    let mut mode_change: Option<Mode> = None;
+    let mut mode_change: Option<u8> = None;
+    let mut roller_heading = roller::Heading::default();
     // A policy load in flight, for the same reason and on the same path as `mode_change`: the
     // robot goes home first, and the swap happens there.
     let mut pending_swap: Option<PendingSwap> = None;
@@ -2733,12 +3459,21 @@ async fn control_loop<T: RobotIo>(
     // `robot.state` timestamp by one inference otherwise. It rides the coast: a coasted tick
     // republishes the last fresh sample, so it must republish that sample's read time too.
     let mut sensors_read_ns = 0u64;
+    // ID 200 is only on the bus when the trunk IMU is the bus board.
+    let mut communication_stats = communication_stats::CommunicationStats::new(
+        duck_control::model::JOINT_IDS
+            .into_iter()
+            .chain((params.trunk_imu.source == params::TrunkImuSource::Bus).then_some(200)),
+    );
+    let raw_port: Arc<str> = Arc::from(params.bus.port.as_str());
+    let mut raw_models = raw_stream::ModelCache::default();
+    let mut motion_report_started = false;
     while !state.shutdown.load(Ordering::Relaxed) {
         ticker.tick().await;
         let tick_start = Instant::now();
 
         let read_at = proto::clock::monotonic_ns();
-        let fresh = match safety.read() {
+        let (mut fresh, mut read_error) = match safety.read() {
             Ok(sensors) => {
                 state.consecutive_errors.store(0, Ordering::Relaxed);
                 if last_census.take().is_some() {
@@ -2746,8 +3481,20 @@ async fn control_loop<T: RobotIo>(
                     state.bus_missing.store(Arc::new(Vec::new()));
                     state.imu_missing.store(false, Ordering::Relaxed);
                 }
+                if !startup_pose_ready {
+                    let usable = safety.imu_ready()
+                        && safety.feetech_control_status().is_none_or(|status| {
+                            status.all_joints_fresh && !status.joints_held && status.imu_ready
+                        });
+                    if usable {
+                        hold = sensors.positions;
+                        startup_pose_ready = true;
+                        state.bus_status.store(None);
+                        state.startup_step(2, "success", "硬件初始化与第一份有效反馈完成");
+                    }
+                }
                 sensors_read_ns = read_at;
-                Some(sensors)
+                (Some(sensors), None)
             }
             Err(e) => {
                 // Only this loop writes the count, so it can be published after the census:
@@ -2784,7 +3531,7 @@ async fn control_loop<T: RobotIo>(
                 } else {
                     bus_drops_quiet += 1;
                 }
-                None
+                (None, Some(e.to_string()))
             }
         };
 
@@ -2793,7 +3540,7 @@ async fn control_loop<T: RobotIo>(
         // safety only observes fresh samples, so a repeat cannot feed the fall debounce, and
         // `known_positions` only advances on fresh ones, so a coasted tick cannot pretend to
         // know where the joints have moved to.
-        let sensors = coast.sample(fresh);
+        let mut sensors = coast.sample(fresh);
 
         if let Some(fresh) = fresh.as_ref() {
             safety.observe(fresh, period);
@@ -2806,7 +3553,12 @@ async fn control_loop<T: RobotIo>(
             }
         }
         state.fallen.store(safety.fallen(), Ordering::Relaxed);
+        if feetech {
+            state.imu_ready.store(safety.imu_ready(), Ordering::Relaxed);
+        }
 
+        // As upstream: IMU readiness gates policy inference below; it does not
+        // manufacture a robot.relax request. Failed observations coast then hold.
         let mut snapshot = intents.snapshot();
 
         // Laser tracking takes what nobody else is asking for. Before the emotion, so a playing
@@ -2948,64 +3700,81 @@ async fn control_loop<T: RobotIo>(
         // Before the enable-driven bring-up below, so a `relax` that arrives in the same tick as a
         // still-set `enabled` flag wins — `request_relax` clears that flag, and reading the request
         // first means the order cannot invert.
-        match intents.take_power_request() {
+        let power_request = intents.take_power_request();
+        match power_request {
             // The power-off has been asked for and torque is off. Standing the robot up now would
             // hand the poweroff a robot mid-ramp, stiff, which is the outcome the sit exists to
             // avoid.
             Some(intents::PowerRequest::Init) if powered_off => {
                 tracing::warn!("robot.init ignored: the robot is powering off")
             }
-            Some(intents::PowerRequest::Init) => match (bringup, sensors.as_ref()) {
-                // Unlike `enable`, this needs no policy: "stand up" is a reasonable thing to ask of
-                // a robot with no walking network at all, and it is what a bench robot needs before
-                // anything else can be tested.
-                (Bringup::Limp, Some(sensors)) => match safety.set_torque(true) {
-                    Ok(()) => {
-                        let to = ramp_target(sensors, safety.imu_ready(), controller.as_mut());
-                        tracing::warn!(
-                            ?HOME_RAMP,
-                            "robot.init: torque on, ramping to the {}",
-                            if to == SEAT_POSITION {
-                                "seat"
+            Some(intents::PowerRequest::Init) => {
+                if feetech && bringup == Bringup::Ready {
+                    hold = duck_control::deployment::home();
+                }
+                if feetech && let Some(controller) = controller.as_mut() {
+                    controller.reset_for_home();
+                }
+                match (bringup, sensors.as_ref()) {
+                    (Bringup::Limp, Some(sensors)) => match safety.set_torque(true) {
+                        Ok(()) => {
+                            let to = if feetech {
+                                duck_control::deployment::home()
                             } else {
-                                "home pose"
-                            }
-                        );
+                                ramp_target(sensors, safety.imu_ready(), controller.as_mut())
+                            };
+                            tracing::warn!(
+                                ?HOME_RAMP,
+                                "robot.init: torque on, ramping to selected pose"
+                            );
+                            bringup = Bringup::Homing {
+                                from: sensors.positions,
+                                since: tick_start,
+                                to,
+                            };
+                        }
+                        Err(e) => tracing::warn!(error = %e, "cannot enable torque"),
+                    },
+                    // Seated: stay seated, stiff. The home pose is the standing one, and ramping a
+                    // sitting robot to it straight-legged pushes it over backwards. The seat is held
+                    // where it is (the disable that comes with a stop already holds it), and the next
+                    // Start hands it back to the sitstand network, which is what stands it up.
+                    (Bringup::Ready, Some(_))
+                        if !feetech && controller.as_ref().is_some_and(|c| c.is_sitting()) =>
+                    {
+                        tracing::warn!(
+                            "robot.init: the robot is sitting — holding the seat, not re-homing"
+                        )
+                    }
+                    // Already up: ramp back to home from wherever the joints are, as the
+                    // prototype's init_position always does — Start on a robot stopped
+                    // mid-crouch must not hand the policy that crouch as its starting pose.
+                    // The policy holds off while Homing runs and resumes at Ready.
+                    (Bringup::Ready, Some(sensors)) => {
+                        tracing::warn!(?HOME_RAMP, "robot.init: re-homing from the current pose");
                         bringup = Bringup::Homing {
                             from: sensors.positions,
                             since: tick_start,
-                            to,
+                            to: if feetech {
+                                duck_control::deployment::home()
+                            } else {
+                                DEFAULT_POSITION
+                            },
                         };
                     }
-                    Err(e) => tracing::warn!(error = %e, "cannot enable torque"),
-                },
-                // Seated: stay seated, stiff. The home pose is the standing one, and ramping a
-                // sitting robot to it straight-legged pushes it over backwards. The seat is held
-                // where it is (the disable that comes with a stop already holds it), and the next
-                // Start hands it back to the sitstand network, which is what stands it up.
-                (Bringup::Ready, Some(_))
-                    if controller.as_ref().is_some_and(|c| c.is_sitting()) =>
-                {
-                    tracing::warn!(
-                        "robot.init: the robot is sitting — holding the seat, not re-homing"
-                    )
+                    (state, _) => tracing::info!(?state, "robot.init: nothing to bring up"),
                 }
-                // Already up: ramp back to home from wherever the joints are, as the
-                // prototype's init_position always does — Start on a robot stopped
-                // mid-crouch must not hand the policy that crouch as its starting pose.
-                // The policy holds off while Homing runs and resumes at Ready.
-                (Bringup::Ready, Some(sensors)) => {
-                    tracing::warn!(?HOME_RAMP, "robot.init: re-homing from the current pose");
-                    bringup = Bringup::Homing {
-                        from: sensors.positions,
-                        since: tick_start,
-                        to: DEFAULT_POSITION,
-                    };
+            }
+            Some(intents::PowerRequest::Home) => {
+                if feetech && bringup == Bringup::Ready && !powered_off {
+                    // Explicit policy-off retains its direct HOME target. It must
+                    // work even when a blind bus already cleared `was_driving`.
+                    if let Some(controller) = controller.as_mut() {
+                        controller.reset_for_home();
+                    }
+                    hold = duck_control::deployment::home();
                 }
-                // Mid-ramp, or no sample to ramp from: nothing to do, and saying so beats
-                // a silent no-op.
-                (state, _) => tracing::info!(?state, "robot.init: nothing to bring up"),
-            },
+            }
             Some(intents::PowerRequest::Relax) => match safety.set_torque(false) {
                 Ok(()) => {
                     tracing::warn!("robot.relax: torque off");
@@ -3033,7 +3802,9 @@ async fn control_loop<T: RobotIo>(
         // robot is back at limp, so the next `init` or Start brings it up like a fresh boot. Torque
         // off first on purpose: a tripped servo is usually a leg, and a robot standing on the other
         // leg while one reboots is not a robot to leave standing.
-        if let Some(ids) = intents.take_reboot_motors() {
+        let reboot_request = intents.take_reboot_motors();
+        let rebooting = reboot_request.is_some();
+        if let Some(ids) = reboot_request {
             let ids: Vec<u8> = if ids.is_empty() {
                 duck_control::model::JOINT_IDS.to_vec()
             } else {
@@ -3064,6 +3835,26 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
+        // A power/cancel request can arrive after the top-of-tick snapshot. Use
+        // its current enable state before considering a new LB edge.
+        snapshot = intents.snapshot();
+        let recovery_request = intents.take_home_skill();
+        if home_recovery {
+            let finished = !controller
+                .as_ref()
+                .is_some_and(|c| c.skill_has_time("stand_test"));
+            if !snapshot.enabled || bringup != Bringup::Ready || powered_off || finished {
+                intents.set_enabled(false);
+                snapshot.enabled = false;
+                home_recovery = false;
+                if let Some(controller) = controller.as_mut() {
+                    controller.reset_for_home();
+                }
+                hold = duck_control::deployment::home();
+                tracing::warn!(finished, "manual recovery ended; returning HOME");
+            }
+        }
+
         // One-shot skill requests, taken once per tick like the power request. They need a
         // driving robot — the prototype's buttons likewise did nothing until the policy ran.
         let requests = intents.take_skills();
@@ -3076,10 +3867,10 @@ async fn control_loop<T: RobotIo>(
                         Ok(()) => tracing::warn!(skill = what, "skill started"),
                         Err(reason) => tracing::warn!(skill = what, reason, "skill refused"),
                     };
-                    if requests.ground_pick {
+                    if requests.ground_pick && !home_recovery && !safety.fallen() {
                         outcome("ground_pick", controller.start_ground_pick());
                     }
-                    if requests.sit_toggle {
+                    if requests.sit_toggle && !home_recovery {
                         match controller.sit_toggle() {
                             Ok(direction) => tracing::warn!(direction, "sit toggle"),
                             Err(reason) => tracing::warn!(reason, "sit toggle refused"),
@@ -3094,6 +3885,9 @@ async fn control_loop<T: RobotIo>(
                             .get(index)
                             .cloned()
                             .unwrap_or_else(|| index.to_string());
+                        if home_recovery && name != "stand_test" {
+                            continue;
+                        }
                         let started = controller.start_skill(index);
                         if soccer_kick == Some(name.as_str()) {
                             soccer_kick_result = Some(started.map(|_| ()).map_err(str::to_owned));
@@ -3218,9 +4012,11 @@ async fn control_loop<T: RobotIo>(
         // the prototype relaunched into pose 0: swapping the network under a moving gait means the
         // next tick is a different policy's idea of what the legs were doing. Torque stays on
         // throughout — the robot holds itself up across the swap rather than sitting down.
-        if let Some(code) = intents.take_mode_switch() {
+        let mode_request = intents.take_mode_switch();
+        let mode_requested = mode_request.is_some();
+        if let Some(code) = mode_request {
             let target = mode_of(code);
-            if target == policy_params.mode {
+            if code == state.mode.load(Ordering::Relaxed) {
                 tracing::info!(
                     mode = target.as_str(),
                     "already in that mode; nothing to switch"
@@ -3270,7 +4066,7 @@ async fn control_loop<T: RobotIo>(
                         voice.play("chirp", false);
                     }
                 }
-                mode_change = Some(target);
+                mode_change = Some(code);
             }
         }
 
@@ -3287,7 +4083,8 @@ async fn control_loop<T: RobotIo>(
         // without one. The request site refuses a switch on a robot that is shutting down; a
         // switch that was already waiting when the shutdown began is that same request arriving
         // late, and `robot.init` is turned away on this path for the same reason.
-        if let Some(target) = mode_change {
+        if let Some(target_code) = mode_change {
+            let target = mode_of(target_code);
             if shutdown_sit.is_some() || powered_off {
                 mode_change = None;
                 tracing::warn!(
@@ -3307,7 +4104,7 @@ async fn control_loop<T: RobotIo>(
                     Bringup::Limp => {
                         mode_change = None;
                         load_mode(
-                            target,
+                            target_code,
                             &mut policy_params,
                             &mut policy_cfg,
                             &mut controller,
@@ -3324,7 +4121,11 @@ async fn control_loop<T: RobotIo>(
                             bringup = Bringup::Homing {
                                 from: sensors.positions,
                                 since: tick_start,
-                                to: DEFAULT_POSITION,
+                                to: if feetech {
+                                    duck_control::deployment::home()
+                                } else {
+                                    DEFAULT_POSITION
+                                },
                             };
                         }
                     }
@@ -3341,7 +4142,9 @@ async fn control_loop<T: RobotIo>(
         // happens there, torque on throughout. A change to any other network is swapped in
         // wherever the robot is, carrying the running state across, so a `walk` reset under a
         // seated robot is a config change and not a stand-up.
-        if let Some(change) = intents.take_policy_change() {
+        let policy_change_request = intents.take_policy_change();
+        let policy_change_requested = policy_change_request.is_some();
+        if let Some(change) = policy_change_request {
             if mode_change.is_some() || pending_swap.is_some() {
                 tracing::warn!("a policy change is already in flight; ignoring this one");
             } else if shutdown_sit.is_some() {
@@ -3353,10 +4156,18 @@ async fn control_loop<T: RobotIo>(
                     change = describe_change(&change),
                     "policy change refused: the robot is shutting down"
                 );
-            } else if let Some(candidate) =
-                candidate_params(&change, &policy_params, &params_path, &mut slot_errors)
-            {
-                let cfg = candidate.resolved();
+            } else if let Some(candidate) = candidate_params(
+                &change,
+                &policy_params,
+                &params_path,
+                &mut slot_errors,
+                feetech,
+            ) {
+                let cfg = resolve_runtime_policy(
+                    candidate.resolved(),
+                    state.mode.load(Ordering::Relaxed),
+                    feetech,
+                );
                 // Only a network that stepped last tick counts as driving: a robot that is
                 // disabled, limp or mid-ramp has nothing running that a swap could interrupt.
                 let driving = if was_driving {
@@ -3367,14 +4178,23 @@ async fn control_loop<T: RobotIo>(
                 let disturbs = change_disturbs(driving.as_ref(), &change, &policy_cfg, &cfg);
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 let load_cfg = cfg.clone();
+                let load_candidate = candidate.clone();
                 let limp_fall = params.safety.limp_fall;
+                let load_state = Arc::clone(&state);
                 let spawned = std::thread::Builder::new()
                     .name("policy-load".to_owned())
                     .spawn(move || {
                         // A receiver that has gone away is a loop that has stopped; nothing
                         // to do with the result then.
-                        let _ = tx
-                            .send(try_controller(&load_cfg, limp_fall).map_err(|e| e.to_string()));
+                        let _ = tx.send(
+                            try_controller_for_candidate(
+                                &load_candidate,
+                                &load_cfg,
+                                limp_fall,
+                                &load_state,
+                            )
+                            .map_err(|e| e.to_string()),
+                        );
                     });
                 match spawned {
                     Err(e) => tracing::error!(
@@ -3402,7 +4222,11 @@ async fn control_loop<T: RobotIo>(
                                 bringup = Bringup::Homing {
                                     from: sensors.positions,
                                     since: tick_start,
-                                    to: DEFAULT_POSITION,
+                                    to: if feetech {
+                                        duck_control::deployment::home()
+                                    } else {
+                                        DEFAULT_POSITION
+                                    },
                                 };
                             }
                         } else {
@@ -3498,6 +4322,12 @@ async fn control_loop<T: RobotIo>(
                 poweroff();
             }
         }
+        if shutdown || rest {
+            // The sit/rest sequence owns the controller now. Finishing the cancelled LB
+            // on the next tick must not reset that seat or pull it back to HOME.
+            home_recovery = false;
+            snapshot = intents.snapshot();
+        }
         let shutdown_sit_hold = controller.as_ref().map_or(SHUTDOWN_SIT, |c| {
             Duration::from_secs_f64(c.shutdown_sit_secs())
         });
@@ -3506,11 +4336,16 @@ async fn control_loop<T: RobotIo>(
         {
             match shutdown_rest.as_ref() {
                 None if tick_start.duration_since(started) >= shutdown_sit_hold => {
-                    tracing::warn!("sit complete: easing into the rest pose");
+                    if feetech {
+                        tracing::warn!("sit complete: holding the seat, no rest pose on Feetech");
+                    } else {
+                        tracing::warn!("sit complete: easing into the rest pose");
+                    }
                     shutdown_rest = Some(RestRamp {
                         from: last_targets,
                         gain: safety.gain().unwrap_or(policy_cfg.gain),
                         since: tick_start,
+                        feetech,
                     });
                 }
                 Some(rest) if rest.done(tick_start) && !shutdown_power_off => {
@@ -3535,6 +4370,168 @@ async fn control_loop<T: RobotIo>(
                 _ => {}
             }
         }
+
+        // All R17 LB edges use the original named skill, including a fallen
+        // robot that is limp or mid-HOME. The torque-on backend first preloads
+        // measured goals and confirms torque, so no old HOME goal can fire.
+        if let Some(request) = recovery_request
+            && feetech
+        {
+            let start = (|| -> Result<bool, String> {
+                if power_request.is_some() || rebooting || shutdown || rest {
+                    return Err("LB 起身已被本轮 HOME / 卸力 / 舵机重启请求取消".into());
+                }
+                if shutdown_sit.is_some() || powered_off {
+                    return Err("正在关机，不能启动 LB 起身".into());
+                }
+                if mode_requested
+                    || policy_change_requested
+                    || mode_change.is_some()
+                    || pending_swap.is_some()
+                {
+                    return Err("正在切换模式或加载模型，请完成后重新按 LB".into());
+                }
+                let native = safety.feetech_control_status();
+                let sensor_ready = |sample: Option<&duck_control::Sensors>,
+                                    native: Option<duck_control::feetech::FeetechControlStatus>,
+                                    warm: bool| {
+                    home_start::recovery_sensors_ready(
+                        sample,
+                        native.is_some_and(|d| d.all_joints_fresh && !d.joints_held),
+                        warm && native.is_some_and(|d| d.imu_mount_verified && d.imu_ready),
+                    )
+                };
+                if !sensor_ready(fresh.as_ref(), native, safety.imu_ready()) {
+                    return Err(
+                        "LB 起身需要本轮新鲜、完整的关节反馈和就绪 IMU，请恢复后重新按键".into(),
+                    );
+                }
+                let allow_upright = bringup == Bringup::Ready;
+                if !allow_upright && !safety.fallen() {
+                    return Err("卸力或回 HOME 途中，仅确认倒地后可按 LB 起身".into());
+                }
+                let controller = controller.as_mut().ok_or("LB 起身模型未加载")?;
+                if !controller
+                    .skill_names()
+                    .get(request.index)
+                    .is_some_and(|s| s == "stand_test")
+                {
+                    return Err("LB 起身模型未加载或已更换，请重新按键".into());
+                }
+                if snapshot.enabled
+                    && bringup == Bringup::Ready
+                    && controller.skill_has_time("stand_test")
+                {
+                    return Ok(false);
+                }
+                let return_home = home_recovery || !snapshot.enabled || bringup != Bringup::Ready;
+                if bringup != Bringup::Limp
+                    && native.and_then(|d| d.torque_state_confirmed) != Some(true)
+                {
+                    return Err("关节上力状态未确认，不能启动 LB 起身".into());
+                }
+                if !intents.activate_home_skill(request) {
+                    return Err("LB 起身请求已取消，请重新按键".into());
+                }
+                // A daemon restart can begin in software Limp while hardware
+                // still holds torque. Match Feetech's existing rollback rule:
+                // only an entry confirmed OFF may be made limp on entry failure.
+                let entry_torque_was_off =
+                    native.and_then(|d| d.torque_state_confirmed) == Some(false);
+                if bringup == Bringup::Limp {
+                    hold = fresh.as_ref().expect("entry checked the sample").positions;
+                    if let Err(e) = safety.set_torque(true) {
+                        intents.set_enabled(false);
+                        snapshot.enabled = false;
+                        return Err(format!("LB 起身上力失败：{e}"));
+                    }
+                    // Torque readback can outlast a control tick. The first model
+                    // observation must be from after that transaction, never from
+                    // the old pre-enable pose. This extra read exists only on LB's
+                    // explicit limp -> torque-on edge, not in the 50 Hz steady path.
+                    let read_at = proto::clock::monotonic_ns();
+                    let next = safety.read();
+                    let ready = next.as_ref().is_ok_and(|sample| {
+                        sensor_ready(
+                            Some(sample),
+                            safety.feetech_control_status(),
+                            safety.imu_ready(),
+                        )
+                    });
+                    if !ready {
+                        if entry_torque_was_off && let Err(e) = safety.set_torque(false) {
+                            tracing::warn!(error = %e, "LB entry rollback could not confirm torque off");
+                        }
+                        intents.set_enabled(false);
+                        snapshot.enabled = false;
+                        fresh = None;
+                        sensors = None;
+                        read_error =
+                            Some("LB torque-on completed without fresh entry sensors".into());
+                        state.consecutive_errors.fetch_add(1, Ordering::Relaxed);
+                        return Err(if entry_torque_was_off {
+                            "LB 上力后反馈未就绪，已请求卸力；恢复反馈后重新按键"
+                        } else {
+                            "LB 上力后反馈未就绪，已取消起身并保留原有上力；恢复反馈后重新按键"
+                        }
+                        .into());
+                    }
+                    let next = next.expect("ready checked the sample");
+                    safety.observe(&next, Duration::ZERO);
+                    state.fallen.store(safety.fallen(), Ordering::Relaxed);
+                    fresh = Some(next);
+                    sensors = coast.sample(fresh);
+                    sensors_read_ns = read_at;
+                    if !allow_upright && !safety.fallen() {
+                        if entry_torque_was_off && let Err(e) = safety.set_torque(false) {
+                            tracing::warn!(error = %e, "LB posture-change rollback could not confirm torque off");
+                        }
+                        intents.set_enabled(false);
+                        snapshot.enabled = false;
+                        return Err("上力期间姿态已改变，取消本次起身；确认倒地后重新按 LB".into());
+                    }
+                }
+                if !intents.home_skill_current(request) {
+                    if bringup == Bringup::Limp
+                        && entry_torque_was_off
+                        && let Err(e) = safety.set_torque(false)
+                    {
+                        tracing::warn!(error = %e, "cancelled LB entry could not confirm torque off");
+                    }
+                    intents.set_enabled(false);
+                    snapshot = intents.snapshot();
+                    return Err("LB 起身已由 HOME / 停止 / 卸力请求取消".into());
+                }
+                // A fallen recovery can take over a ground-pick, seat or another
+                // named skill. Upright policy-origin LB keeps the old arbitration.
+                if return_home || safety.fallen() {
+                    controller.reset_for_home();
+                }
+                controller
+                    .start_skill(request.index)
+                    .map_err(str::to_owned)?;
+                hold = fresh
+                    .as_ref()
+                    .expect("entry required a current sample")
+                    .positions;
+                bringup = Bringup::Ready;
+                limp_fall = LimpFall::Idle;
+                falling.reset();
+                home_recovery = return_home;
+                snapshot = intents.snapshot();
+                state.enable_refusal.store(None);
+                tracing::warn!(
+                    return_home,
+                    "LB recovery started from the current measured pose"
+                );
+                Ok(true)
+            })();
+            if let Err(reason) = start {
+                state.enable_refusal.store(Some(Arc::new(reason.clone())));
+                tracing::warn!(%reason, "LB recovery refused");
+            }
+        }
+        state.home_recovery.store(home_recovery, Ordering::Relaxed);
 
         // Limp-fall (`[safety] limp_fall`): catch the fall on the way down.
         //
@@ -3642,7 +4639,7 @@ async fn control_loop<T: RobotIo>(
                         tracing::warn!("posed — handing back to the standing policy");
                         limp_fall = LimpFall::Idle;
                         falling.reset();
-                        hold = DEFAULT_POSITION;
+                        hold = duck_control::deployment::home();
                         // Hand back to the policy, and let it choose. The twist has been
                         // held at zero through the whole sequence, so with nobody driving
                         // the standing network is what command magnitude selects — which
@@ -3813,6 +4810,7 @@ async fn control_loop<T: RobotIo>(
         // the robot is not handed back mid-command; and leaving body-pose mode snaps the
         // body back to nominal rather than gliding, which is its B-button exit.
         let twist_target = if in_limp_fall { [0.0; 3] } else { gated.twist };
+        let movement_requested = wants_walking_scale(twist_target, snapshot.pose.active);
         if in_limp_fall {
             twist_ema = [0.0; 3];
         }
@@ -3905,7 +4903,11 @@ async fn control_loop<T: RobotIo>(
         {
             match safety.set_torque(true) {
                 Ok(()) => {
-                    let to = ramp_target(sensors, safety.imu_ready(), controller.as_mut());
+                    let to = if feetech {
+                        duck_control::deployment::home()
+                    } else {
+                        ramp_target(sensors, safety.imu_ready(), controller.as_mut())
+                    };
                     tracing::warn!(
                         ?HOME_RAMP,
                         "enabling the policy: torque on, ramping to the {}",
@@ -3934,13 +4936,15 @@ async fn control_loop<T: RobotIo>(
         // here, at the pose the ramp reached, until they land: the ramp exists so the swap happens
         // at rest, and going `Ready` with the old controller for the second the load still needs
         // would hand it the robot for exactly that second.
-        if let Bringup::Homing { .. } = bringup
+        if let Bringup::Homing { to, .. } = bringup
             && bringup.homing_target(tick_start).is_none()
             && pending_swap
                 .as_ref()
                 .is_some_and(|p| p.disturbs && !p.ready())
         {
-            hold = DEFAULT_POSITION;
+            // A slow load must keep the endpoint this ramp selected, including the
+            // official seated bring-up target, until the replacement is ready.
+            hold = to;
         } else if let Bringup::Homing { .. } = bringup
             && bringup.homing_target(tick_start).is_none()
         {
@@ -3949,9 +4953,9 @@ async fn control_loop<T: RobotIo>(
             // up each network, so this blocks the loop for a moment — deliberately, and in the one
             // place where a stalled command stream costs nothing, because the robot is holding a
             // pose rather than mid-stride. Missed ticks in that window are expected.
-            if let Some(target) = mode_change.take() {
+            if let Some(target_code) = mode_change.take() {
                 load_mode(
-                    target,
+                    target_code,
                     &mut policy_params,
                     &mut policy_cfg,
                     &mut controller,
@@ -4003,6 +5007,11 @@ async fn control_loop<T: RobotIo>(
                     }
                     controller = built;
                     policy_params = candidate;
+                    if state.feetech && controller.is_some() {
+                        // A repaired model/profile only unblocks motion once its replacement
+                        // has passed the running configuration and retained-context gates.
+                        state.deployment_error.store(None);
+                    }
                     // Whatever this slot could not do before, it is not doing it now: either
                     // it loaded, or it went back to a default that is known to.
                     match &change {
@@ -4089,8 +5098,8 @@ async fn control_loop<T: RobotIo>(
             warned_imu_warming = true;
         }
 
-        // Drive only with a sample to drive from: a tick whose read failed has no
-        // observation to build, and inventing one would feed the policy a stale robot.
+        // Drive with a fresh sample or one inside the official three-tick coast
+        // window. After that window, hold the last measured pose until recovery.
         //
         // And only once the ramp is done, or the policy's first step would come from wherever the
         // robot was slumped. A fall does not stop the driving, as the prototype does not
@@ -4154,6 +5163,47 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
+        if feetech {
+            // Keep the guard at its original point in the tick. These flags need
+            // no UART transaction or deep copy of the full diagnostic payload.
+            let native = safety.feetech_control_status();
+            let report = home_start_guard.observe(
+                tick_start,
+                fresh.as_ref(),
+                &duck_control::deployment::home(),
+                home_start::Conditions {
+                    home_phase: bringup == Bringup::Ready && !in_limp_fall && !powered_off,
+                    all_joints_fresh: native
+                        .as_ref()
+                        .is_some_and(|d| d.all_joints_fresh && !d.joints_held),
+                    imu_ready: imu_warm
+                        && native
+                            .as_ref()
+                            .is_some_and(|d| d.imu_mount_verified && d.imu_ready),
+                    torque_confirmed: native
+                        .as_ref()
+                        .is_some_and(|d| d.torque_state_confirmed == Some(true) && !d.joints_held),
+                },
+            );
+            if snapshot.enable_generation != policy_enable_generation {
+                policy_enable_generation = snapshot.enable_generation;
+                policy_enable_latched = false;
+            }
+            if home_recovery {
+                // A lying robot cannot satisfy the upright Walk start check.
+                // This exception only owns LB recovery, never ordinary enable.
+                policy_enable_latched = true;
+            } else if let Some(reason) =
+                home_start::check_edge(&mut snapshot.enabled, &mut policy_enable_latched, &report)
+            {
+                // Refusal is final for this request: becoming HOME later cannot start it.
+                intents.set_enabled(false);
+                state.enable_refusal.store(Some(Arc::new(reason.clone())));
+                tracing::warn!(%reason, "R17 policy start refused before inference");
+            }
+            state.home_start.store(Some(Arc::new(report)));
+        }
+
         let driving = snapshot.enabled
             && bringup == Bringup::Ready
             && controller.is_some()
@@ -4203,12 +5253,18 @@ async fn control_loop<T: RobotIo>(
                 // Even a brief explicit disable ends the recurrent episode. The resume
                 // grace period below is for dropped sensor reads, not a user's stop.
                 let seated = controller.as_mut().is_some_and(|controller| {
-                    controller.reset();
+                    if feetech {
+                        controller.reset_for_home();
+                    } else {
+                        controller.reset();
+                    }
                     // A move cut short is dropped rather than resumed on the next Start.
                     controller.stop_moves();
                     controller.is_sitting()
                 });
-                hold = if seated {
+                hold = if feetech {
+                    duck_control::deployment::home()
+                } else if seated {
                     // Sitting: hold the seat. The home pose is the standing one, and driving a
                     // seated robot straight to it pushes it over backwards. The next Start hands
                     // the seat back to the sitstand network, and standing up is A from there.
@@ -4232,17 +5288,15 @@ async fn control_loop<T: RobotIo>(
             }
         }
         was_driving = driving;
+        if !driving {
+            roller_heading.reset();
+        }
 
-        // Voltage adaptation: the servos' effective kP tracks their supply, so scaling the
-        // action by (nominal / measured) holds the robot's response steady as the pack
-        // sags. The EMA is clamped to a plausible band so a bad reading cannot become a
-        // wild scale.
         let scale_mult = if policy_cfg.voltage_adapt && battery_v > 0.0 {
             policy_cfg.nominal_voltage / battery_v.clamp(6.0, 9.5)
         } else {
             1.0
         };
-
         let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
             // The limp-fall sequence, before anything else — `driving` is false throughout,
             // so without this it would fall through to the hold branch and the robot would
@@ -4269,7 +5323,7 @@ async fn control_loop<T: RobotIo>(
                     // frame where the two can disagree.
                     limp_fall
                         .pose_target(tick_start, limp_fall_pose)
-                        .unwrap_or(DEFAULT_POSITION),
+                        .unwrap_or(duck_control::deployment::home()),
                     params.safety.limp_fall_pose_gain,
                     true,
                     "limp_pose".into(),
@@ -4299,7 +5353,21 @@ async fn control_loop<T: RobotIo>(
             }
             (true, Some(sensors)) => {
                 let controller = controller.as_mut().expect("driving implies a controller");
-                match controller.step(sensors, &command, snapshot.pose.active, dt, scale_mult) {
+                let adapted = if feetech && policy_cfg.mode == Mode::Roller {
+                    if fresh.is_some() {
+                        roller_heading.adapt(&command, &sensors.imu, tick_start)
+                    } else {
+                        roller_heading.reset();
+                        PolicyCommand {
+                            twist: [0.0; 3],
+                            ..command
+                        }
+                    }
+                } else {
+                    roller_heading.reset();
+                    command
+                };
+                match controller.step(sensors, &adapted, snapshot.pose.active, dt, scale_mult) {
                     Ok(step) => (
                         step.targets,
                         step.gain,
@@ -4505,7 +5573,19 @@ async fn control_loop<T: RobotIo>(
         // a restart cannot snap a mouth.
         // An idle yawn opens it further than a client asked, never less: the yawn only runs
         // while nothing asks the robot to move, and a client holding the beak open keeps it so.
-        if driving && theremin_state.is_none() && chorale_state.is_none() {
+        // R17: a homed robot holding HOME can use the same official mouth intent.
+        // Startup, homing, relax, limp-fall and a blind bus still keep the held target.
+        let mouth_ready = mouth_intent_ready(
+            bringup == Bringup::Ready,
+            in_limp_fall,
+            sensors.is_some(),
+            imu_warm,
+            powered_off,
+        );
+        if (driving || (feetech && mouth_ready))
+            && theremin_state.is_none()
+            && chorale_state.is_none()
+        {
             targets[duck_control::model::MOUTH_INDEX] =
                 duck_control::model::mouth_target(snapshot.mouth.max(idle.mouth));
         }
@@ -4515,10 +5595,23 @@ async fn control_loop<T: RobotIo>(
             watch.commanded(&targets);
         }
 
-        last_targets = targets;
-        match safety.apply(targets, hold, gain) {
-            Ok(applied) => limits.extend(applied.limits),
-            Err(e) => tracing::warn!(error = %e, "bus write failed"),
+        // Expose the same per-joint hold targets enforced by the Feetech writer.
+        // This hardware-adapter extension does not reset the policy controller.
+        if targets.iter().all(|v| v.is_finite()) {
+            for (target, measured) in targets.iter_mut().zip(safety.held_joint_positions()) {
+                if let Some(measured) = measured {
+                    *target = measured;
+                }
+            }
+        }
+        if startup_pose_ready {
+            last_targets = targets;
+            match safety.apply(targets, hold, gain) {
+                Ok(applied) => limits.extend(applied.limits),
+                // Upstream keeps the last motor goal when a write fails and tries the
+                // next tick. A transport error is not an instruction to drop the robot.
+                Err(e) => tracing::warn!(error = %e, "bus write failed"),
+            }
         }
 
         vettally.tick(&vetbook::Facts {
@@ -4540,10 +5633,129 @@ async fn control_loop<T: RobotIo>(
             sounds_played: voice.as_ref().map(|v| v.played()),
         });
 
+        // These post-apply facts include the torque/clamp verdict of this tick.
+        // Accounting is independent of reports and of whether anyone is connected.
+        let native_control = safety.feetech_control_status();
+        if let Some(trace) = safety.feetech_sync_trace() {
+            communication_stats.observe(trace);
+        }
+        let raw_bus = safety.feetech_snapshot().map(|native| {
+            if !motion_report_started
+                && startup_pose_ready
+                && fresh.is_some()
+                && native.dynamic.all_joints_fresh
+                && native.dynamic.imu_ready
+            {
+                // A numeric snapshot exists before any usable sensor read. Keep
+                // HOME refused until the first complete, converged observation,
+                // or its accepted request would be consumed on a blind tick.
+                state.bus_status.store(None);
+                motion_report_started = true;
+            }
+            raw_models.capture(controller.as_ref());
+            let loaded = controller.is_some() && state.policy_error.load().is_none();
+            raw_stream::Bus {
+                port: raw_port.clone(),
+                loaded_models: raw_models.loaded(),
+                active_model: raw_models.active(),
+                skills: raw_stream::Skills {
+                    getup: loaded && state.policies.load().stand.is_some(),
+                    pick: loaded && state.policies.load().ground_pick.is_some(),
+                },
+                dynamic: raw_stream::BusDynamic {
+                    device_communication: communication_stats.clone(),
+                    startup_pose_ready,
+                    last_cycle_error: read_error,
+                    cycle: state.ticks.load(Ordering::Relaxed) + 1,
+                    fresh_sample: fresh.is_some(),
+                    all_joints_fresh: fresh.is_some() && native.dynamic.all_joints_fresh,
+                    partial_sample: fresh.is_some() && !native.dynamic.all_joints_fresh,
+                    read_recovery: if fresh.is_some() {
+                        "fresh"
+                    } else if sensors.is_some() {
+                        "coasting"
+                    } else {
+                        "holding"
+                    },
+                    homed: state.homed.load(Ordering::Relaxed),
+                    home_start_guard: state.home_start.load_full(),
+                    last_enable_refusal: state.enable_refusal.load_full(),
+                    policy_enabled: intents.enabled(),
+                    home_recovery,
+                    walk_action_scale: policy_cfg.action_scale,
+                    walking_action_scale: policy_cfg.action_scale,
+                    hold_action_scale: policy_cfg.action_scale,
+                    head_lowpass: policy_cfg.head_lowpass.unwrap_or(1.0),
+                    legs_lowpass: policy_cfg.legs_lowpass.unwrap_or(1.0),
+                    action_scale: policy_cfg.action_scale,
+                    voltage_scale_mult: scale_mult,
+                    voltage_adapt: policy_cfg.voltage_adapt,
+                    nominal_voltage: policy_cfg.nominal_voltage,
+                    active_action_scale: if driving {
+                        controller.as_ref().and_then(|c| c.applied_action_scale())
+                    } else {
+                        None
+                    },
+                    active_target_filters: if driving
+                        && controller
+                            .as_ref()
+                            .and_then(|c| c.applied_action_scale())
+                            .is_some()
+                    {
+                        controller.as_ref().map(|c| {
+                            let (head_lowpass, legs_lowpass) = c.active_target_filters();
+                            raw_stream::TargetFilters {
+                                head_lowpass,
+                                legs_lowpass,
+                            }
+                        })
+                    } else {
+                        None
+                    },
+                    scale_use: if driving
+                        && controller
+                            .as_ref()
+                            .is_some_and(|c| c.active_uniform_profile())
+                    {
+                        "joint_uniform"
+                    } else if driving && policy_label == "walk" {
+                        if movement_requested {
+                            "walking"
+                        } else {
+                            "hold"
+                        }
+                    } else {
+                        policy_label.as_ref()
+                    }
+                    .to_owned(),
+                    model_action_scales: raw_stream::ActionScales {
+                        walk: policy_cfg.action_scale,
+                        stand: policy_cfg.standing_action_scale,
+                        stand_test: policy_cfg
+                            .skills
+                            .iter()
+                            .find(|s| s.name == "stand_test")
+                            .and_then(|s| s.params.action_scale)
+                            .unwrap_or(policy_cfg.action_scale),
+                        sitstand: 1.0,
+                        ground_pick: policy_cfg.ground_pick_action_scale,
+                        roulade: policy_cfg
+                            .skills
+                            .iter()
+                            .find(|s| s.name == "roulade")
+                            .and_then(|s| s.params.action_scale)
+                            .unwrap_or(policy_cfg.action_scale),
+                    },
+                },
+                native,
+            }
+        });
+
         // Only assemble a frame when somebody is subscribed. On a robot nobody usually is,
         // and this would otherwise be a per-tick allocation on the thread that should not
         // be visiting the allocator without a reason.
-        if state.state_tx.receiver_count() > 0
+        let official_subscribed = state.state_tx.receiver_count() > 0;
+        let raw_state = if (official_subscribed || state.raw.subscribed())
             && let Some(sensors) = sensors.as_ref()
         {
             // A bus transaction of its own (~1 ms), so here: after the goal positions went out,
@@ -4559,7 +5771,7 @@ async fn control_loop<T: RobotIo>(
                 }
                 _ => Vec::new(),
             };
-            let _ = state.state_tx.send(proto::RobotState {
+            let frame = Arc::new(proto::RobotState {
                 t: state.started.elapsed().as_secs_f64(),
                 movement: proto::MoveState {
                     requested: snapshot.command.twist,
@@ -4568,15 +5780,19 @@ async fn control_loop<T: RobotIo>(
                     limited_by: limits.iter().map(|l| limit_name(*l).to_owned()).collect(),
                 },
                 head: command.head,
-                policy: policy_label.into_owned(),
+                policy: policy_label.to_string(),
                 safety: proto::SafetyState {
                     fallen: safety.fallen(),
                     // Limp means "the robot is actually at limp gain" — which now happens
                     // in exactly one place, the limp-fall sequence riding a fall down. A
                     // bare fall verdict is a report, not a state.
-                    limp: matches!(limp_fall, LimpFall::Limp { .. }),
+                    limp: matches!(limp_fall, LimpFall::Limp { .. })
+                        || (feetech
+                            && native_control
+                                .as_ref()
+                                .is_some_and(|d| d.torque_state_confirmed == Some(false))),
                     gravity: sensors.imu.gravity,
-                    gain: safety.gain(),
+                    gain: if feetech { None } else { safety.gain() },
                     picked_up: pickup_paused,
                 },
                 control_loop: proto::LoopState {
@@ -4614,6 +5830,11 @@ async fn control_loop<T: RobotIo>(
                 imu: Some(proto::ImuState {
                     gyro: sensors.imu.gyro,
                     quat: sensors.imu.quat,
+                    // The same read as `quat`: the snapshot keeps the view of the sample it used.
+                    fusion: raw_bus
+                        .as_ref()
+                        .and_then(|bus| bus.native.imu_fusion)
+                        .map(imu_fusion_state),
                 }),
                 frames: Some(mapping::frames_at(mapping::head_joints_of(
                     &sensors.positions,
@@ -4621,9 +5842,29 @@ async fn control_loop<T: RobotIo>(
                 skeleton: mapping::skeleton_at(&sensors.positions),
                 hearing: pet.as_ref().map(|_| hearing),
             });
+            if official_subscribed {
+                let _ = state.state_tx.send(frame.clone());
+            }
+            Some(frame)
+        } else {
+            None
+        };
+        if raw_bus.is_some() || raw_state.is_some() {
+            state.raw.publish(raw_stream::Snapshot {
+                cycle: state.ticks.load(Ordering::Relaxed) + 1,
+                state: raw_state,
+                bus: raw_bus,
+            });
         }
 
         let ticks = state.ticks.fetch_add(1, Ordering::Relaxed) + 1;
+        if ticks == 1 {
+            state.startup_step(
+                4,
+                "success",
+                "首个控制周期完成；50 Hz 循环运行，运动需显式请求",
+            );
+        }
         state.last_tick_us.store(
             state.started.elapsed().as_micros() as u64,
             Ordering::Relaxed,
@@ -4700,6 +5941,8 @@ async fn control_loop<T: RobotIo>(
         f64::from_bits(state.battery_v.load(Ordering::Relaxed)),
         true,
     );
+    // Like upstream, service teardown does not implicitly change motor torque.
+    // Installation/power-off tools must explicitly request robot.relax beforehand.
     tracing::info!("control loop stopped");
 }
 
@@ -4712,6 +5955,13 @@ async fn control_loop<T: RobotIo>(
 /// which would read as "no policy".
 fn file_name(path: &std::path::Path) -> Option<String> {
     Some(path.file_name()?.to_string_lossy().into_owned())
+}
+
+/// Shared by motion control and raw telemetry in the same control thread.
+fn control_ticker(period: Duration) -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker
 }
 
 /// The sample a tick steps from, and how stale it may get.
@@ -4780,6 +6030,27 @@ fn has_any_wav(bank: &std::path::Path) -> bool {
             wavs.any(|w| w.is_ok_and(|w| w.path().extension().is_some_and(|ext| ext == "wav")))
         })
     })
+}
+
+/// The snapshot's fusion view as the state stream says it: the other orientation under the
+/// name of what it is.
+fn imu_fusion_state(tick: duck_control::feetech_snapshot::ImuFusionTick) -> proto::ImuFusionState {
+    use duck_control::gyro_fusion::{FusionMode, Verdict};
+    proto::ImuFusionState {
+        verdict: match tick.verdict {
+            Verdict::Follow => proto::ImuFusionVerdict::Follow,
+            Verdict::Accepted => proto::ImuFusionVerdict::Accepted,
+            Verdict::Rejected => proto::ImuFusionVerdict::Rejected,
+            Verdict::Slew => proto::ImuFusionVerdict::Slew,
+            Verdict::RealignLong => proto::ImuFusionVerdict::RealignLong,
+            Verdict::RealignGap => proto::ImuFusionVerdict::RealignGap,
+            Verdict::Fallback => proto::ImuFusionVerdict::Fallback,
+            Verdict::Disabled => proto::ImuFusionVerdict::Disabled,
+        },
+        theta_deg: tick.theta_deg,
+        fused: (tick.mode == FusionMode::Chip).then_some(tick.other_quat),
+        chip: (tick.mode == FusionMode::Gyro).then_some(tick.other_quat),
+    }
 }
 
 fn limit_name(limit: duck_control::safety::Limit) -> &'static str {
@@ -4969,10 +6240,25 @@ fn start_head_imu(state: &Arc<RobotState>, params: &Params, no_hardware: bool) {
             .lost("--fake/--sim: there is no head IMU behind either".to_owned());
         return;
     }
+    let excluded = (params.trunk_imu.source != params::TrunkImuSource::Bus).then(|| {
+        (
+            params.trunk_imu.i2c_device.clone(),
+            u16::from(params.trunk_imu.i2c_address),
+        )
+    });
     let state = Arc::clone(state);
     let spawned = std::thread::Builder::new()
         .name("head-imu".into())
-        .spawn(move || head_imu::run(&state.head_imu, &state.head_imu_tx, &state.shutdown));
+        .spawn(move || {
+            head_imu::run(
+                &state.head_imu,
+                &state.head_imu_tx,
+                &state.shutdown,
+                excluded
+                    .as_ref()
+                    .map(|(device, address)| (device.as_str(), *address)),
+            )
+        });
     if let Err(e) = spawned {
         tracing::error!(error = %e, "cannot start the head IMU reader");
     }
@@ -5045,12 +6331,13 @@ async fn handle(
     intents: Arc<Intents>,
     stream: UnixStream,
 ) -> std::io::Result<()> {
+    let peer = stream.peer_cred()?;
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
 
     // `None` until the client subscribes. Once set, the connection is both a request
     // channel and a state stream, so the loop below waits on whichever speaks first.
-    let mut states: Option<tokio::sync::broadcast::Receiver<proto::RobotState>> = None;
+    let mut states: Option<tokio::sync::broadcast::Receiver<Arc<proto::RobotState>>> = None;
     // What to advertise, once `btd` has subscribed. A second stream on the same connection, which
     // is why the read loop selects over a pair of options rather than one receiver.
     let mut beacons: Option<tokio::sync::broadcast::Receiver<proto::ChoraleAdvertise>> = None;
@@ -5168,6 +6455,132 @@ async fn handle(
             }
         };
 
+        if request.method == proto::method::ROBOT_RAW_SUBSCRIBE {
+            if let Some(id) = request.id.clone() {
+                let params = request.params.unwrap_or_else(|| serde_json::json!({}));
+                if let Err(error) = serde_json::from_value::<proto::RawSubscribeParams>(params) {
+                    write_line(
+                        &mut write_half,
+                        &proto::Response::err(
+                            Some(id),
+                            proto::Error::new(proto::code::INVALID_PARAMS, error.to_string()),
+                        ),
+                    )
+                    .await?;
+                    continue;
+                }
+                drop(states);
+                drop(beacons);
+                return raw_stream::serve(state, lines, write_half, id).await;
+            }
+            continue;
+        }
+
+        if matches!(
+            request.method.as_str(),
+            "robot.relax" | "robot.init" | "robot.enable" | "robot.shutdown"
+        ) || (request.method == "robot.busCommand"
+            && request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("action"))
+                .and_then(|a| a.as_str())
+                == Some("relax"))
+        {
+            tracing::warn!(method = %request.method, peer_uid = peer.uid(), peer_pid = ?peer.pid(),
+                "control request received (not execution confirmation)");
+        }
+
+        if state.commissioning.load(Ordering::Relaxed)
+            && matches!(request.method.as_str(), "robot.relax" | "robot.stop")
+        {
+            let response = feetech_commissioning::dispatch(
+                &state,
+                request.id.clone().unwrap_or(proto::Id::Number(0)),
+                serde_json::json!({"action":"relax"}),
+            )
+            .await;
+            if request.id.is_some() {
+                write_line(&mut write_half, &response).await?;
+            }
+            continue;
+        }
+        if request.method == "robot.busCommand" {
+            if let Some(id) = request.id.clone() {
+                let response = feetech_commissioning::dispatch(
+                    &state,
+                    id,
+                    request.params.clone().unwrap_or_default(),
+                )
+                .await;
+                write_line(&mut write_half, &response).await?;
+            }
+            continue;
+        }
+        if request.method == "robot.startupSubscribe" {
+            let mut receiver = state.startup.subscribe();
+            let first = receiver.borrow_and_update().clone();
+            write_line(
+                &mut write_half,
+                &serde_json::json!({"jsonrpc":"2.0","id":request.id,"result":first}),
+            )
+            .await?;
+            loop {
+                tokio::select! {
+                    changed = receiver.changed() => {
+                        if changed.is_err() { break; }
+                        let report = receiver.borrow_and_update().clone();
+                        write_line(&mut write_half, &serde_json::json!({"jsonrpc":"2.0","method":"robot.startup","params":report})).await?;
+                    }
+                    _ = lines.next_line() => break,
+                }
+            }
+            return Ok(());
+        }
+        if request.method == "robot.busStatus" {
+            if let Some(id) = request.id.clone() {
+                // Every Feetech report, whichever branch serves it, says what the control RPCs
+                // accept — from the same `ControlFeatures` that `dispatch` refuses by.
+                let features = state.feetech.then(|| ControlFeatures::of(&state));
+                if let Some(report) = state.bus_status.load_full()
+                    && startup_phase(report.get("phase").and_then(serde_json::Value::as_str))
+                {
+                    // An empty native snapshot already exists while ID 200 is
+                    // warming. Keep the actual startup phase visible to clients.
+                    let result = aged_bus_report(report.as_ref());
+                    write_bus_report(&mut write_half, &id, &result, features).await?;
+                } else if let Some(report) = state.bus_snapshot.load_full() {
+                    let mut response = proto::Response::ok(Some(id), report.as_ref());
+                    if let (Some(features), Some(serde_json::Value::Object(result))) =
+                        (features, response.result.as_mut())
+                    {
+                        result.insert(
+                            "control_features".into(),
+                            serde_json::to_value(features).expect("control features"),
+                        );
+                    }
+                    write_line(&mut write_half, &response).await?;
+                } else if let Some(snapshot) = state.raw.latest.load_full()
+                    && let Some(bus) = snapshot.bus.as_ref()
+                {
+                    let report = bus.report();
+                    write_bus_report(&mut write_half, &id, &report, features).await?;
+                } else if let Some(report) = state.bus_status.load_full() {
+                    let result = aged_bus_report(report.as_ref());
+                    write_bus_report(&mut write_half, &id, &result, features).await?;
+                } else {
+                    let response = proto::Response::err(
+                        Some(id),
+                        proto::Error::new(
+                            proto::code::INVALID_REQUEST,
+                            "native bus report is not available in this mode",
+                        ),
+                    );
+                    write_line(&mut write_half, &response).await?;
+                }
+            }
+            continue;
+        }
         let call = request.as_call();
 
         if let Ok(proto::Call::Hello(hello)) = &call {
@@ -5188,7 +6601,9 @@ async fn handle(
         // at 50 Hz a response per message would be pure overhead, and there is nothing
         // useful to say about a velocity that is superseded 20 ms later.
         let Some(id) = request.id.clone() else {
-            if let Ok(call) = call {
+            if !state.read_only.load(Ordering::Relaxed)
+                && let Ok(call) = call
+            {
                 apply_intent(&state, &intents, &call);
             }
             continue;
@@ -5233,6 +6648,16 @@ async fn handle(
 /// Apply a continuous intent. Shared by the notification path and the request path, so a
 /// client that sends `robot.move` with an `id` is not silently ignored — the spec permits
 /// either, and refusing one because of a framing choice would be a surprise.
+fn mouth_intent_ready(
+    homed: bool,
+    falling: bool,
+    sensors: bool,
+    imu_warm: bool,
+    powered_off: bool,
+) -> bool {
+    homed && !falling && sensors && imu_warm && !powered_off
+}
+
 fn apply_intent(state: &RobotState, intents: &Intents, call: &proto::Call) -> bool {
     match call {
         proto::Call::RobotMove(p) => {
@@ -5268,7 +6693,9 @@ fn apply_intent(state: &RobotState, intents: &Intents, call: &proto::Call) -> bo
         // would be pure overhead. The one-shot press stays a request (`dispatch` refuses
         // it with a reason); the loop arbitrates either way.
         proto::Call::RobotDo(p) => {
-            queue_skill(state, intents, &p.skill);
+            if bus_startup_refusal(state).is_none() {
+                queue_skill(state, intents, &p.skill);
+            }
             true
         }
         // Same story for the wheee hold, which arrives per tick while the trigger is down.
@@ -5596,19 +7023,40 @@ fn ramp_target(
 /// it. Pressing the button is otherwise the only way to discover that, and a button that silently
 /// does nothing reads as a broken robot rather than a stale config.
 fn pad_bindings_report(config: &std::path::Path, state: &RobotState) -> proto::PadBindingsResult {
-    let bindings = params::edit::pad_bindings(config).unwrap_or_default();
-    let defaults = params::PadParams::default();
+    let profile = if state.feetech {
+        params::PadProfile::Feetech
+    } else {
+        params::PadProfile::Official
+    };
+    let bindings = match params::edit::pad_bindings_for_profile(config, profile) {
+        Ok(bindings) => bindings,
+        Err(error) => {
+            return proto::PadBindingsResult {
+                bindings: profile
+                    .buttons()
+                    .iter()
+                    .map(|button| proto::PadBinding {
+                        button: (*button).to_owned(),
+                        skill: String::new(),
+                        overridden: false,
+                        error: Some(error.clone()),
+                    })
+                    .collect(),
+            };
+        }
+    };
     let known = do_names(&state.policies.load(), &state.emotions);
 
     proto::PadBindingsResult {
-        bindings: params::PadParams::BUTTONS
+        bindings: profile
+            .buttons()
             .iter()
             .filter_map(|button| {
                 let skill = bindings.skill(button)?;
                 Some(proto::PadBinding {
                     button: (*button).to_owned(),
                     skill: skill.to_owned(),
-                    overridden: Some(skill) != defaults.skill(button),
+                    overridden: Some(skill) != profile.default_skill(button),
                     // An empty binding is a button switched off on purpose, not a fault.
                     error: (!skill.is_empty() && !known.iter().any(|s| s == skill))
                         .then(|| format!("this robot has no skill called {skill:?}")),
@@ -5629,19 +7077,23 @@ fn pad_bindings_report(config: &std::path::Path, state: &RobotState) -> proto::P
 /// here rather than beside the rest of `pad.*` in `configd`. A refusal naming the real skills is
 /// worth much more than a button that turns out to do nothing.
 fn bind_pad_request(p: &proto::PadBindParams, state: &RobotState) -> proto::IntentResult {
-    let defaults = params::PadParams::default();
-    if defaults.skill(&p.button).is_none() {
+    let profile = if state.feetech {
+        params::PadProfile::Feetech
+    } else {
+        params::PadProfile::Official
+    };
+    if profile.default_skill(&p.button).is_none() {
         return proto::IntentResult::refused(format!(
             "no bindable button called {:?}; expected one of {}",
             p.button,
-            params::PadParams::names()
+            profile.names()
         ));
     }
 
     // Absent is "put it back", exactly as an absent path is for `robot.loadPolicy`.
     let wanted = match p.skill.as_deref() {
         Some(skill) => skill,
-        None => defaults.skill(&p.button).unwrap_or_default(),
+        None => profile.default_skill(&p.button).unwrap_or_default(),
     };
 
     if !wanted.is_empty() {
@@ -5658,12 +7110,15 @@ fn bind_pad_request(p: &proto::PadBindParams, state: &RobotState) -> proto::Inte
         }
     }
 
-    let current = params::edit::pad_bindings(&state.config_path).unwrap_or_default();
+    let current = match params::edit::pad_bindings_for_profile(&state.config_path, profile) {
+        Ok(current) => current,
+        Err(error) => return proto::IntentResult::refused(error),
+    };
     if current.skill(&p.button) == Some(wanted) {
         return proto::IntentResult::already(format!("{} already runs {wanted:?}", p.button));
     }
 
-    match params::edit::bind_pad(&state.config_path, &p.button, wanted) {
+    match params::edit::bind_pad_for_profile(&state.config_path, profile, &p.button, wanted) {
         Ok(()) => proto::IntentResult::accepted(),
         Err(e) => proto::IntentResult::refused(e),
     }
@@ -5703,6 +7158,11 @@ fn load_policy_request(
         );
     }
 
+    if state.feetech && p.path.is_none() {
+        return proto::IntentResult::refused(
+            "Feetech model reset requires explicit exported paths; stock model fallback is disabled",
+        );
+    }
     let path = match p.path.as_deref() {
         None => None,
         // The literal that turns a slot off, exactly as `[policy] <slot> = "none"` does. It names
@@ -5850,12 +7310,61 @@ fn queue_skill(state: &RobotState, intents: &Intents, skill: &str) -> bool {
     }
 }
 
+fn bus_startup_refusal(state: &RobotState) -> Option<String> {
+    if !state.feetech {
+        return None;
+    }
+    if let Some(reason) = state.deployment_error.load_full() {
+        return Some(format!(
+            "模型部署配置不可用，采集继续；动作未接受：{reason}"
+        ));
+    }
+    let status = state.bus_status.load_full()?;
+    let phase = status.get("phase")?.as_str()?;
+    if !startup_phase(Some(phase)) {
+        return None;
+    }
+    Some(
+        status
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(
+                || "固件尚未完成总线初始化，请等待启动完成后重新按键".into(),
+                |error| format!("固件总线尚未就绪：{error}；请在恢复后重新按键"),
+            ),
+    )
+}
+
+fn startup_phase(phase: Option<&str>) -> bool {
+    matches!(
+        phase,
+        Some("configuring_bus" | "waiting_for_bus" | "configuration_error" | "configuring_uart")
+    )
+}
+
 fn dispatch(
     state: &RobotState,
     intents: &Intents,
     id: proto::Id,
     call: &proto::Call,
 ) -> proto::Response {
+    if state.read_only.load(Ordering::Relaxed)
+        && !matches!(
+            call,
+            proto::Call::RobotHealth
+                | proto::Call::RobotSafeToRestart
+                | proto::Call::RobotModelApi
+                | proto::Call::Hello(_)
+        )
+    {
+        return proto::Response::err(
+            Some(id),
+            proto::Error::new(
+                proto::code::INVALID_REQUEST,
+                "robotd is read-only: motor commands are disabled; uncalibrated telemetry is available via robot.busStatus",
+            ),
+        );
+    }
     match call {
         proto::Call::RobotMove(_)
         | proto::Call::RobotHead(_)
@@ -5892,8 +7401,8 @@ fn dispatch(
         }
 
         // A skill request is queued for the loop's next tick. Refused here only for what
-        // this side can already know — the skill was never configured, or the robot is
-        // down; the loop still arbitrates against whatever move is mid-flight, exactly as
+        // this side can already know — the skill was never configured, or the entry
+        // feedback is unavailable; the loop still arbitrates against whatever move is mid-flight, exactly as
         // the prototype's buttons did.
         proto::Call::RobotDo(p) => {
             // Not refused for being down. A skill on a fallen robot is the human's call, and
@@ -5903,7 +7412,38 @@ fn dispatch(
             // nothing is the worst answer available: the loop drops a skill request whenever
             // the policy is not driving, and it says so only in the journal. That silence cost
             // an evening once already.
-            let result = if !intents.enabled() {
+            let result = if let Some(reason) = bus_startup_refusal(state) {
+                proto::IntentResult::refused(reason)
+            } else if state.feetech && p.skill == "stand_test" {
+                if let Some(index) = state
+                    .policies
+                    .load()
+                    .skills
+                    .iter()
+                    .position(|s| s == "stand_test")
+                {
+                    let reason = state.home_start.load_full().map_or_else(
+                        || Some("LB 起身正在等待新鲜关节反馈和就绪 IMU".into()),
+                        |report| {
+                            report.recovery_refusal(
+                                Instant::now(),
+                                state.homed.load(Ordering::Relaxed),
+                                state.fallen.load(Ordering::Relaxed),
+                            )
+                        },
+                    );
+                    if let Some(reason) = reason {
+                        proto::IntentResult::refused(reason)
+                    } else {
+                        intents.request_home_skill(index);
+                        proto::IntentResult::accepted()
+                    }
+                } else {
+                    proto::IntentResult::refused("LB 起身模型未加载")
+                }
+            } else if state.home_recovery.load(Ordering::Relaxed) && p.skill != "stand_test" {
+                proto::IntentResult::refused("手动起身正在运行；Start 可取消回 HOME")
+            } else if !intents.enabled() {
                 // Only the pad can start the policy: `robotctl robot` has `init` and `relax`
                 // and no `enable`, so naming a command here would be naming one that does not
                 // exist.
@@ -5976,6 +7516,15 @@ fn dispatch(
         // circumstance that changes under a running daemon, and the reader says what it is
         // waiting for in `robot.state`'s laser block rather than here.
         proto::Call::RobotLaserTrack(p) => {
+            if p.active && !ControlFeatures::of(state).laser_track {
+                return proto::Response::ok(
+                    Some(id),
+                    &proto::LaserTrackResult {
+                        accepted: false,
+                        reason: Some("laser tracking is not enabled on this robot".into()),
+                    },
+                );
+            }
             intents.request_laser(p.active);
             // One chaser at a time: a dot and a ball would fight over the legs.
             if p.active {
@@ -5988,6 +7537,14 @@ fn dispatch(
         // laser's reason: whether `mediad` answers is a circumstance, and the soccer block in
         // `robot.state` says what it is waiting for. Laser tracking goes off, as above.
         proto::Call::RobotSoccer(p) => {
+            if p.active && p.autonomous && !ControlFeatures::of(state).autonomous {
+                return proto::Response::ok(
+                    Some(id),
+                    &proto::IntentResult::refused(
+                        "autonomous soccer is not enabled for the Feetech candidate",
+                    ),
+                );
+            }
             if p.active {
                 intents.request_laser(false);
             }
@@ -6003,6 +7560,14 @@ fn dispatch(
         // otherwise leave the camera looking for a dot and the legs following it, on a robot
         // somebody just switched back to being theirs. Soccer by hand is left alone — it is a pad's.
         proto::Call::RobotAutonomous(p) => {
+            if p.active && !ControlFeatures::of(state).autonomous {
+                return proto::Response::ok(
+                    Some(id),
+                    &proto::IntentResult::refused(
+                        "autonomy is not enabled for the Feetech candidate",
+                    ),
+                );
+            }
             if intents.autonomous() && !p.active {
                 intents.request_laser(false);
                 if intents.soccer().autonomous {
@@ -6067,18 +7632,43 @@ fn dispatch(
         // state and that state is what they get, and a pad held a beat too long should not report
         // an error.
         proto::Call::RobotSetMode(p) => {
-            let target = match p.mode.as_str() {
-                "walk" => Some(Mode::Walk),
-                "roller" => Some(Mode::Roller),
+            let code = match p.mode.as_str() {
+                "walk" => Some(0),
+                "roller" => Some(roller::CROUCH_CODE),
+                "roller_crouch" if state.feetech => Some(roller::CROUCH_CODE),
+                "roller_spin" if state.feetech => Some(roller::SPIN_CODE),
                 _ => None,
             };
-            let result = match target {
-                None => proto::IntentResult::refused("mode must be \"walk\" or \"roller\""),
+            let active = state.mode.load(Ordering::Relaxed);
+            let action_change = code.is_some_and(|c| c != 0 && mode_of(active) == Mode::Roller);
+            let result = match code {
+                None => proto::IntentResult::refused(
+                    "mode must be walk, roller, roller_crouch or roller_spin",
+                ),
                 Some(_) if state.policies.load().walk.is_none() => proto::IntentResult::refused(
                     "no policy on this robot, so there is nothing to switch between",
                 ),
-                Some(mode) => {
-                    intents.request_mode_switch(mode_code(mode));
+                Some(c) if state.feetech && c != 0 && !roller::available() => {
+                    proto::IntentResult::refused(
+                        "roller ONNX models are not installed; walking policy unchanged",
+                    )
+                }
+                Some(_)
+                    if state.feetech
+                        && action_change
+                        && (!state.homed.load(Ordering::Relaxed)
+                            || state.moving.load(Ordering::Relaxed)
+                            || state.sitting.load(Ordering::Relaxed)) =>
+                {
+                    proto::IntentResult::refused(
+                        "roller change requires stationary HOME with no active skill",
+                    )
+                }
+                Some(c) if state.feetech && c == active => {
+                    proto::IntentResult::already("mode already selected")
+                }
+                Some(c) => {
+                    intents.request_mode_switch(c);
                     state.vetbook.bump(proto::vetbook::key::GAIT_CHANGES, 1.0);
                     proto::IntentResult::accepted()
                 }
@@ -6186,6 +7776,15 @@ fn dispatch(
                     .to_owned(),
                 soccer: Some(intents.soccer()).filter(|s| s.active),
                 autonomous: intents.autonomous(),
+                roller_action: (state.feetech
+                    && mode_of(state.mode.load(Ordering::Relaxed)) == Mode::Roller)
+                    .then(|| {
+                        if state.mode.load(Ordering::Relaxed) == roller::SPIN_CODE {
+                            "spin".to_owned()
+                        } else {
+                            "crouch".to_owned()
+                        }
+                    }),
             },
         ),
 
@@ -6274,28 +7873,118 @@ fn dispatch(
             )
         }
 
+        proto::Call::RobotRawSubscribe(_) => proto::Response::err(
+            Some(id),
+            proto::Error::new(
+                proto::code::INVALID_REQUEST,
+                "raw subscription requires its own connection",
+            ),
+        ),
         proto::Call::RobotStop => {
             intents.stop();
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
 
-        // A refusal here is a normal answer with a reason, not an error: the client asked
-        // something reasonable and the daemon declined. Gravity is never one of those
-        // reasons — see below.
+        // Refuse starting a stopped R17 policy outside measured HOME.
+        // An already running policy retains official fall/recovery transitions.
         proto::Call::RobotEnable(p) => {
             // `toggle` flips the robot's own state — the pad's Start. Evaluated here, not
             // in the client, because a client-side belief drifts (relax, shutdown, either
             // side restarting) and a stale one turns Start into a no-op every other press.
-            let on = if p.toggle { !intents.enabled() } else { p.on };
-            // Never refused for being down. Start on a robot lying on the floor is exactly
-            // how someone asks it to stand back up, and it brings the robot up and hands it
-            // to the standing policy like any other enable.
+            let was_enabled = intents.enabled();
+            let on = if p.toggle {
+                !(was_enabled || intents.home_skill_pending())
+            } else {
+                p.on
+            };
+            let starting = on && !was_enabled;
+            if on && let Some(reason) = bus_startup_refusal(state) {
+                state.enable_refusal.store(Some(Arc::new(reason.clone())));
+                return proto::Response::ok(Some(id), &proto::IntentResult::refused(reason));
+            }
+            if starting && state.feetech {
+                let reason = state.home_start.load_full().map_or_else(
+                    || Some("不能进入保持：尚未确认实际 HOME 和直立姿态，请先回 HOME".into()),
+                    |report| report.refusal(Instant::now()),
+                );
+                if let Some(reason) = reason {
+                    if p.toggle {
+                        // Start is also the way back to HOME. The entry guard may
+                        // refuse inference, but must not strand the recovery button.
+                        intents.request_init();
+                        state.enable_refusal.store(None);
+                        return proto::Response::ok(
+                            Some(id),
+                            &proto::IntentResult {
+                                accepted: true,
+                                reason: Some(
+                                    "正在回 HOME，策略保持关闭；到位后再次按 Start 进入保持".into(),
+                                ),
+                            },
+                        );
+                    }
+                    state.enable_refusal.store(Some(Arc::new(reason.clone())));
+                    tracing::warn!(%reason, "R17 policy start refused at IPC");
+                    return proto::Response::ok(
+                        Some(id),
+                        &proto::IntentResult {
+                            accepted: false,
+                            reason: Some(reason),
+                        },
+                    );
+                }
+            }
+            if starting
+                && state.feetech
+                && (!state.imu_ready.load(Ordering::Relaxed)
+                    || state.consecutive_errors.load(Ordering::Relaxed) != 0)
+            {
+                return proto::Response::ok(
+                    Some(id),
+                    &proto::IntentResult {
+                        accepted: false,
+                        reason: Some("Feetech enable needs live sensors and a verified IMU".into()),
+                    },
+                );
+            }
+            if starting
+                && state.feetech
+                && (state.policy_error.load().is_some() || state.policies.load().walk.is_none())
+            {
+                return proto::Response::ok(
+                    Some(id),
+                    &proto::IntentResult {
+                        accepted: false,
+                        reason: Some(
+                            "walking policy is unavailable; use init for position-only standing"
+                                .into(),
+                        ),
+                    },
+                );
+            }
+            if starting {
+                state.enable_refusal.store(None);
+            }
             let result = {
                 intents.set_enabled(on);
-                // No init here: stopping is what returns the robot to its home pose (the
-                // loop commands it directly on the disable — the prototype's "returning
-                // to default pose"), so the next start already begins from home. From
-                // limp, the enable-triggered bring-up still ramps torque on as ever.
+                if state.feetech && p.toggle && !on && bus_startup_refusal(state).is_none() {
+                    // A paused policy may already have stopped driving, so its
+                    // falling-edge hold is not enough to execute Start-off HOME.
+                    intents.request_init();
+                    state.enable_refusal.store(None);
+                } else if state.feetech
+                    && !on
+                    && was_enabled
+                    && bus_startup_refusal(state).is_none()
+                {
+                    // The web/CLI explicit stop is direct HOME, including after
+                    // inference has already paused. An idle disable must not arm it.
+                    intents.request_home_hold();
+                    state.enable_refusal.store(None);
+                }
+                // Ordinary explicit disable keeps the direct HOME path.
+                // R17 Start-off additionally requests init above, including while paused.
+                // From limp, enable-triggered bring-up still ramps torque on as ever.
                 proto::IntentResult {
                     accepted: true,
                     reason: Some(
@@ -6319,7 +8008,9 @@ fn dispatch(
         proto::Call::RobotInit => {
             // Never refused for gravity: init works whatever the robot is lying on, which
             // is the prototype's behaviour and what a bench actually needs.
-            let result = {
+            let result = if let Some(reason) = bus_startup_refusal(state) {
+                proto::IntentResult::refused(reason)
+            } else {
                 intents.request_init();
                 proto::IntentResult::accepted()
             };
@@ -6354,14 +8045,23 @@ fn dispatch(
                 model_api: MODEL_API,
             },
         ),
-        proto::Call::Hello(_) => proto::Response::ok(
-            Some(id),
-            &proto::HelloResult {
-                api_version: proto::API_VERSION,
-                daemon_version: proto::semver::Version::parse(env!("CARGO_PKG_VERSION")).ok(),
-                revision: proto::build_info!().revision.map(str::to_owned),
-            },
-        ),
+        proto::Call::Hello(params) => {
+            if params.api_version != proto::API_VERSION {
+                tracing::warn!(
+                    client_api = params.api_version,
+                    daemon_api = proto::API_VERSION,
+                    "API version skew; known calls remain available"
+                );
+            }
+            proto::Response::ok(
+                Some(id),
+                &proto::HelloResult {
+                    api_version: proto::API_VERSION,
+                    daemon_version: proto::semver::Version::parse(env!("CARGO_PKG_VERSION")).ok(),
+                    revision: proto::build_info!().revision.map(str::to_owned),
+                },
+            )
+        }
         // `update.*` is `updaterd`'s namespace. A client reaching here aimed at the wrong
         // socket, so say that rather than report a generic failure.
         other => proto::Response::err(
@@ -6372,6 +8072,113 @@ fn dispatch(
             ),
         ),
     }
+}
+
+/// The motion cache is already a JSON Value. Serializing its borrowed envelope
+/// avoids Response::ok's second Value tree; typed reports keep their original path.
+#[derive(serde::Serialize)]
+struct BorrowedBusStatus<'a, R> {
+    jsonrpc: &'static str,
+    id: &'a proto::Id,
+    result: R,
+}
+
+/// What this daemon's control RPCs accept, decided in one place: `dispatch` refuses by it, startup
+/// switches autonomy on by it, and every Feetech `robot.busStatus` report carries it as
+/// `control_features` — so a client is never told a control is there that the daemon then
+/// refuses, or the other way round. Studio reads it instead of guessing from `api_version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+struct ControlFeatures {
+    laser_track: bool,
+    autonomous: bool,
+}
+
+/// The Feetech candidate's autonomy — `robot.autonomous` and autonomous soccer — is off this
+/// round. Turning it on is this one constant: the refusals and the reported feature follow it.
+const FEETECH_AUTONOMY_ENABLED: bool = false;
+
+impl ControlFeatures {
+    const fn for_backend(feetech: bool) -> Self {
+        Self {
+            laser_track: true,
+            autonomous: !feetech || FEETECH_AUTONOMY_ENABLED,
+        }
+    }
+
+    fn of(state: &RobotState) -> Self {
+        Self::for_backend(state.feetech)
+    }
+}
+
+/// A JSON bus report with `control_features` added while serializing, so a borrowed cache is
+/// still written without a second Value tree.
+#[derive(serde::Serialize)]
+struct WithControlFeatures<'a> {
+    #[serde(flatten)]
+    report: &'a serde_json::Value,
+    control_features: ControlFeatures,
+}
+
+/// One JSON bus report onto the wire: with `control_features` when this robot reports them
+/// (Feetech) and the report is an object, exactly as before otherwise.
+async fn write_bus_report(
+    out: &mut tokio::net::unix::OwnedWriteHalf,
+    id: &proto::Id,
+    report: &serde_json::Value,
+    features: Option<ControlFeatures>,
+) -> std::io::Result<()> {
+    match features {
+        Some(control_features) if report.is_object() => {
+            let result = WithControlFeatures {
+                report,
+                control_features,
+            };
+            let response = BorrowedBusStatus {
+                jsonrpc: proto::JSONRPC_VERSION,
+                id,
+                result,
+            };
+            write_line(out, &response).await
+        }
+        _ => {
+            let response = BorrowedBusStatus {
+                jsonrpc: proto::JSONRPC_VERSION,
+                id,
+                result: report,
+            };
+            write_line(out, &response).await
+        }
+    }
+}
+
+fn aged_bus_report(report: &CachedBusReport) -> std::borrow::Cow<'_, serde_json::Value> {
+    if !report["native"]["servo_observations"].is_object()
+        && !report["native"]["imu_observation"].is_object()
+    {
+        return std::borrow::Cow::Borrowed(&report.value);
+    }
+    let mut value = report.value.clone();
+    // Plain cached reports also age their own serialized evidence. They never borrow
+    // captures from a subsequently published startup attempt or control snapshot.
+    let elapsed_ms = report.cached_at.elapsed().as_millis() as u64;
+    for key in ["servo_observations", "imu_observation"] {
+        if let Some(age) = value["native"][key]["age_ms"].as_u64() {
+            value["native"][key]["age_ms"] = age.saturating_add(elapsed_ms).into();
+        }
+    }
+    if value["native"]["servo_observations"].is_object()
+        && let Some(observations) = &report.servo_observations
+    {
+        value["native"]["servo_observations"] =
+            serde_json::to_value(observations).expect("servo observations");
+    }
+    if value["native"]["imu_observation"].is_object()
+        && let Some(observation) = &report.imu_observation
+    {
+        value["native"]["imu_observation"] =
+            serde_json::to_value(observation).expect("IMU observation");
+    }
+    std::borrow::Cow::Owned(value)
 }
 
 async fn write_line<T: serde::Serialize>(
@@ -6386,7 +8193,7 @@ async fn write_line<T: serde::Serialize>(
 }
 
 /// Resolve on SIGTERM (systemd stop) or SIGINT (Ctrl-C).
-async fn shutdown() {
+async fn shutdown() -> &'static str {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = match signal(SignalKind::terminate()) {
         Ok(s) => s,
@@ -6400,8 +8207,8 @@ async fn shutdown() {
         Err(_) => return std::future::pending().await,
     };
     tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
+        _ = term.recv() => "SIGTERM",
+        _ = int.recv() => "SIGINT",
     }
 }
 
@@ -6613,6 +8420,185 @@ mod tests {
         assert_eq!(v, 0.3);
     }
 
+    /// The fusion view's other orientation is named by what it is: the fused attitude when the
+    /// robot publishes the chip's, the chip's when it publishes the fused one.
+    #[test]
+    fn the_imu_fusion_view_names_the_other_orientation() {
+        use duck_control::feetech_snapshot::ImuFusionTick;
+        use duck_control::gyro_fusion::{FusionMode, Verdict};
+        let tick = |mode| ImuFusionTick {
+            mode,
+            verdict: Verdict::Slew,
+            theta_deg: 6.5,
+            other_quat: [0.5; 4],
+        };
+        let chip = imu_fusion_state(tick(FusionMode::Chip));
+        assert_eq!(
+            (chip.fused, chip.chip, chip.verdict, chip.theta_deg),
+            (Some([0.5; 4]), None, proto::ImuFusionVerdict::Slew, 6.5)
+        );
+        let gyro = imu_fusion_state(tick(FusionMode::Gyro));
+        assert_eq!((gyro.fused, gyro.chip), (None, Some([0.5; 4])));
+    }
+
+    // Drive the real quaternion decoder through startup, rather than making the
+    // readiness flag become true after an arbitrary number of fake reads.
+    struct StartupWarmIo {
+        inner: FakeIo,
+        decoder: duck_control::imu::SflpDecoder,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        valid_quaternion: bool,
+        incomplete_reads: usize,
+    }
+
+    impl RobotIo for StartupWarmIo {
+        fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let mut sensors = self.inner.read()?;
+            let mut raw = [0; duck_control::imu::IMU_BLOCK_LEN];
+            if self.valid_quaternion {
+                raw[6..8].copy_from_slice(&0x3800u16.to_le_bytes()); // x = 0.5
+            }
+            sensors.imu = self.decoder.decode(&raw);
+            Ok(sensors)
+        }
+        fn feetech_control_status(&self) -> Option<duck_control::feetech::FeetechControlStatus> {
+            Some(duck_control::feetech::FeetechControlStatus {
+                all_joints_fresh: self.inner.reads > self.incomplete_reads,
+                joints_held: self.inner.reads <= self.incomplete_reads,
+                imu_ready: self.decoder.ready(),
+                imu_mount_verified: true,
+                torque_state_confirmed: Some(false),
+            })
+        }
+        fn write(&mut self, _: &duck_control::JointTargets) -> duck_control::io::Result<()> {
+            panic!("startup must not send targets")
+        }
+        fn set_gain(&mut self, _: u16) -> duck_control::io::Result<()> {
+            panic!("startup must not send gains")
+        }
+        fn set_torque(&mut self, _: bool) -> duck_control::io::Result<()> {
+            panic!("startup must not write torque")
+        }
+        fn reboot(&mut self, _: u8) -> duck_control::io::Result<()> {
+            panic!("startup must not reboot hardware")
+        }
+        fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> {
+            panic!("startup must not add diagnostic reads")
+        }
+    }
+
+    fn startup_warm_io(
+        failures: u32,
+        incomplete_reads: usize,
+        valid_quaternion: bool,
+    ) -> (Safety<StartupWarmIo>, Arc<std::sync::atomic::AtomicUsize>) {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let io = StartupWarmIo {
+            inner: FakeIo::at(DEFAULT_POSITION).failing_reads(failures),
+            decoder: duck_control::imu::SflpDecoder::default(),
+            reads: Arc::clone(&reads),
+            valid_quaternion,
+            incomplete_reads,
+        };
+        (Safety::new(io, SafetyConfig::default()), reads)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_imu_confirmation_uses_control_period_without_writes() {
+        let (mut safety, reads) = startup_warm_io(0, 0, true);
+        let state = state();
+        let period = Duration::from_millis(20);
+        let began = tokio::time::Instant::now();
+        assert_eq!(
+            adopt_startup_pose(&mut safety, &state, period).await,
+            Some(DEFAULT_POSITION)
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 25);
+        assert_eq!(began.elapsed(), period * 24);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_read_failures_keep_one_second_backoff_before_imu_confirmation() {
+        let (mut safety, reads) = startup_warm_io(2, 0, true);
+        let state = state();
+        let period = Duration::from_millis(20);
+        let began = tokio::time::Instant::now();
+        assert!(
+            adopt_startup_pose(&mut safety, &state, period)
+                .await
+                .is_some()
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 27);
+        assert_eq!(began.elapsed(), Duration::from_secs(2) + period * 24);
+        assert_eq!(state.startup_bus_failures.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_incomplete_joint_feedback_never_uses_fast_confirmation() {
+        let (mut safety, reads) = startup_warm_io(0, 26, true);
+        let state = state();
+        let began = tokio::time::Instant::now();
+        assert!(
+            adopt_startup_pose(&mut safety, &state, Duration::from_millis(20))
+                .await
+                .is_some()
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 27);
+        assert_eq!(began.elapsed(), Duration::from_secs(26));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_invalid_imu_does_not_wait_forever_at_fifty_hz() {
+        let (mut safety, reads) = startup_warm_io(0, 0, false);
+        let state = state();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            adopt_startup_pose(&mut safety, &state, Duration::from_millis(20)),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "zero quaternion must never satisfy startup"
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            26,
+            "only one bounded warmup burst"
+        );
+        assert_eq!(state.startup.borrow()["steps"]["2"]["status"], "waiting");
+        assert_eq!(
+            state.bus_status.load_full().unwrap()["phase"],
+            "waiting_for_bus"
+        );
+    }
+
+    #[test]
+    fn startup_notifications_only_publish_changes_and_keep_late_snapshot() {
+        let state = state();
+        let mut receiver = state.startup.subscribe();
+        receiver.borrow_and_update();
+        state.startup_step(2, "waiting", "IMU not ready");
+        assert!(receiver.has_changed().unwrap());
+        receiver.borrow_and_update();
+        state.startup_step(2, "waiting", "IMU not ready");
+        assert!(!receiver.has_changed().unwrap());
+        state.startup_step(2, "success", "first valid sample");
+        state.startup_step(3, "failed", "model unavailable");
+        state.startup_step(4, "success", "first completed cycle");
+        let late = state.startup.subscribe();
+        let report = late.borrow();
+        assert_eq!(report["steps"]["3"]["status"], "failed");
+        assert_eq!(report["steps"]["4"]["status"], "success");
+    }
+
+    #[tokio::test]
+    async fn control_completion_is_an_event_even_before_main_starts_waiting() {
+        let state = state();
+        drop(ControlThreadExit(Arc::clone(&state.control_exited)));
+        state.control_exited.notified().await;
+    }
+
     /// A `RobotState` over a real config file, for the two calls that write one.
     fn state_over(text: &str) -> (tempfile::TempDir, Arc<RobotState>) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6629,7 +8615,11 @@ mod tests {
     fn setting_a_skill_keeps_what_the_call_left_out() {
         let dir = tempfile::tempdir().expect("tempdir");
         let onnx = dir.path().join("bow.onnx");
-        std::fs::write(&onnx, b"not really an onnx").expect("write");
+        std::fs::write(
+            &onnx,
+            include_bytes!("../../duck-control/tests/fixtures/feedforward.onnx"),
+        )
+        .expect("write");
         let (_cfg, state) = state_over("");
         let intents = Intents::default();
 
@@ -6932,6 +8922,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn feetech_rpc_reports_five_buttons_and_resets_down_without_remapping() {
+        let (_dir, state) = state_over("[bus]\nprotocol = \"feetech\"\n[pad]\ndpad_down = \"\"\n");
+        let report = pad_bindings_report(&state.config_path, &state);
+        assert_eq!(
+            report
+                .bindings
+                .iter()
+                .map(|b| b.button.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "x", "lb", "rb", "dpad_down"]
+        );
+        assert_eq!(report.bindings[0].skill, "ground_pick");
+        assert!(report.bindings[4].overridden);
+        let reset = bind_pad_request(
+            &proto::PadBindParams {
+                button: "dpad_down".into(),
+                skill: None,
+            },
+            &state,
+        );
+        assert!(reset.accepted, "{reset:?}");
+        assert_eq!(
+            pad_bindings_report(&state.config_path, &state).bindings[4].skill,
+            "sit_toggle"
+        );
+        for button in ["b", "y"] {
+            assert!(
+                !bind_pad_request(
+                    &proto::PadBindParams {
+                        button: button.into(),
+                        skill: Some(String::new())
+                    },
+                    &state
+                )
+                .accepted
+            );
+        }
+    }
+
+    #[test]
+    fn binding_rpc_refuses_bad_or_changed_profile_config_without_defaulting() {
+        let (_dir, state) = state_over("[bus]\nprotocol = \"feetech\"\n");
+        for text in [
+            "[pad]\na = \"\"\n",
+            "[bus]\nprotocol = \"feetech\"\n[pad]\na = 9\n",
+        ] {
+            std::fs::write(&state.config_path, text).unwrap();
+            let report = pad_bindings_report(&state.config_path, &state);
+            assert!(
+                report
+                    .bindings
+                    .iter()
+                    .all(|b| b.skill.is_empty() && b.error.is_some())
+            );
+            let result = bind_pad_request(
+                &proto::PadBindParams {
+                    button: "a".into(),
+                    skill: Some(String::new()),
+                },
+                &state,
+            );
+            assert!(!result.accepted, "{result:?}");
+            assert_eq!(std::fs::read_to_string(&state.config_path).unwrap(), text);
+        }
+    }
+
     /// The limp-fall pose ramp: starts where the robot landed, ends at the standing pose,
     /// and reports itself finished rather than pinning at the end — the state machine reads
     /// `None` as "hand back to the policy".
@@ -7162,6 +9219,431 @@ mod tests {
         assert!(init.accepted, "nor may init refuse for gravity");
     }
 
+    fn r17_guard_state() -> RobotState {
+        let mut params = Params::default();
+        params.bus.protocol = params::BusProtocol::Feetech;
+        let state = RobotState::new(&params, Path::new("/test/robotd.toml"), false, false);
+        state.imu_ready.store(true, Ordering::Relaxed);
+        state.homed.store(true, Ordering::Relaxed);
+        state.policies.store(Arc::new(PolicyNames {
+            walk: Some("/test/walk/policy.onnx".into()),
+            stand: None,
+            ground_pick: None,
+            sitstand: None,
+            skills: Vec::new(),
+        }));
+        state
+    }
+
+    fn r17_enable(
+        state: &RobotState,
+        intents: &Intents,
+        on: bool,
+        toggle: bool,
+    ) -> proto::IntentResult {
+        dispatch(
+            state,
+            intents,
+            proto::Id::Number(1),
+            &proto::Call::RobotEnable(proto::EnableParams { on, toggle }),
+        )
+        .result_as()
+        .unwrap()
+    }
+
+    fn r17_home_report(tilt: f64) -> home_start::Report {
+        let mut sensors = duck_control::io::Sensors::default();
+        sensors.imu.gravity = [tilt.to_radians().sin(), 0.0, -tilt.to_radians().cos()];
+        let mut guard = home_start::Guard::default();
+        let mut report = None;
+        for _ in 0..3 {
+            report = Some(guard.observe(
+                Instant::now(),
+                Some(&sensors),
+                &[0.0; NUM_JOINTS],
+                home_start::Conditions {
+                    home_phase: true,
+                    all_joints_fresh: true,
+                    imu_ready: true,
+                    torque_confirmed: true,
+                },
+            ));
+        }
+        report.unwrap()
+    }
+
+    #[test]
+    fn r17_homed_flag_alone_cannot_enable_and_home_does_not_replay_the_press() {
+        let state = r17_guard_state();
+        let intents = Intents::new();
+        assert!(!r17_enable(&state, &intents, true, false).accepted);
+        assert!(!intents.enabled());
+        state.home_start.store(Some(Arc::new(r17_home_report(0.0))));
+        assert!(
+            !intents.enabled(),
+            "becoming HOME must not replay a rejected press"
+        );
+        assert!(r17_enable(&state, &intents, true, false).accepted);
+        assert!(intents.enabled());
+    }
+
+    #[test]
+    fn r17_start_outside_home_requests_home_without_enabling() {
+        let state = r17_guard_state();
+        let intents = Intents::new();
+        state
+            .home_start
+            .store(Some(Arc::new(r17_home_report(20.0))));
+        let home = r17_enable(&state, &intents, false, true);
+        assert!(home.accepted);
+        assert!(home.reason.unwrap().contains("正在回 HOME"));
+        assert!(!intents.enabled());
+        assert_eq!(
+            intents.take_power_request(),
+            Some(intents::PowerRequest::Init)
+        );
+        intents.set_enabled(true);
+        assert!(
+            r17_enable(&state, &intents, true, false).accepted,
+            "already enabled is idempotent and retains official recovery"
+        );
+        assert!(r17_enable(&state, &intents, false, true).accepted);
+        assert!(!intents.enabled());
+        assert_eq!(
+            intents.take_power_request(),
+            Some(intents::PowerRequest::Init)
+        );
+        assert!(r17_enable(&state, &intents, false, false).accepted);
+    }
+
+    #[test]
+    fn r17_explicit_disable_returns_home_only_after_an_enabled_policy() {
+        for (enabled, feetech, starting_bus, return_home) in [
+            (true, true, false, true),
+            (false, true, false, false),
+            (true, false, false, false),
+            (true, true, true, false),
+        ] {
+            let mut state = r17_guard_state();
+            state.feetech = feetech;
+            if starting_bus {
+                state
+                    .bus_status
+                    .store(Some(crate::CachedBusReport::shared(serde_json::json!({
+                        "phase": "waiting_for_bus"
+                    }))));
+            }
+            let intents = Intents::new();
+            intents.set_enabled(enabled);
+            assert!(r17_enable(&state, &intents, false, false).accepted);
+            assert!(!intents.enabled());
+            assert_eq!(
+                intents.take_power_request(),
+                return_home.then_some(intents::PowerRequest::Home),
+                "enabled={enabled}, feetech={feetech}, starting_bus={starting_bus}"
+            );
+        }
+
+        // A redundant disable must not replace a pending explicit relax with HOME.
+        let state = r17_guard_state();
+        let intents = Intents::new();
+        intents.request_relax();
+        assert!(r17_enable(&state, &intents, false, false).accepted);
+        assert_eq!(
+            intents.take_power_request(),
+            Some(intents::PowerRequest::Relax)
+        );
+    }
+
+    #[test]
+    fn r17_init_needs_no_home_imu_or_readiness_precheck() {
+        let state = r17_guard_state();
+        state.imu_ready.store(false, Ordering::Relaxed);
+        state.consecutive_errors.store(5, Ordering::Relaxed);
+        state.homed.store(false, Ordering::Relaxed);
+        state.fallen.store(true, Ordering::Relaxed);
+        let intents = Intents::new();
+        let result: proto::IntentResult = dispatch(
+            &state,
+            &intents,
+            proto::Id::Number(1),
+            &proto::Call::RobotInit,
+        )
+        .result_as()
+        .unwrap();
+        assert!(result.accepted);
+        assert_eq!(
+            intents.take_power_request(),
+            Some(intents::PowerRequest::Init)
+        );
+        assert!(!intents.enabled());
+        assert!(
+            !r17_enable(&state, &intents, true, false).accepted,
+            "HOME acceptance must not bypass the policy entry guard"
+        );
+    }
+
+    /// Limp-fall ships ON, and it must refuse a fallen robot nothing.
+    ///
+    /// This is the contract that answers "I booted it face-down and pressed Start": enable
+    /// and init are never refused for gravity, whatever the mode is set to.
+    #[test]
+    fn r17_startup_refuses_motion_without_queuing_it_for_later() {
+        // The IPC socket outlives a failed startup. An accepted HOME made padd
+        // believe the robot was up although no control thread could consume it.
+        let state = r17_guard_state();
+        for phase in ["configuring_bus", "waiting_for_bus", "configuration_error"] {
+            state
+                .bus_status
+                .store(Some(crate::CachedBusReport::shared(serde_json::json!({
+                    "mode":"motion","phase":phase,"error":"Feetech ID 200 response timeout"
+                }))));
+            let intents = Intents::new();
+            let init: proto::IntentResult = dispatch(
+                &state,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotInit,
+            )
+            .result_as()
+            .unwrap();
+            assert!(!init.accepted, "{phase}");
+            assert!(!r17_enable(&state, &intents, true, false).accepted);
+            assert!(!r17_enable(&state, &intents, false, true).accepted);
+            let skill: proto::IntentResult = dispatch(
+                &state,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotDo(proto::DoParams {
+                    skill: "stand_test".into(),
+                }),
+            )
+            .result_as()
+            .unwrap();
+            assert!(!skill.accepted);
+            assert_eq!(intents.take_power_request(), None);
+            assert!(!intents.enabled() && !intents.home_skill_pending());
+            assert!(r17_enable(&state, &intents, false, false).accepted);
+        }
+        state.bus_status.store(Some(crate::CachedBusReport::shared(
+            serde_json::json!({"mode":"motion","phase":"control"}),
+        )));
+        let intents = Intents::new();
+        let init: proto::IntentResult = dispatch(
+            &state,
+            &intents,
+            proto::Id::Number(1),
+            &proto::Call::RobotInit,
+        )
+        .result_as()
+        .unwrap();
+        assert!(init.accepted);
+        assert_eq!(
+            intents.take_power_request(),
+            Some(intents::PowerRequest::Init)
+        );
+    }
+
+    #[tokio::test]
+    async fn r17_empty_snapshot_and_warming_imu_do_not_accept_home() {
+        // ID 200 can identify itself before it supplies a usable attitude. Drive
+        // the real loop through failed reads and convergence while its native
+        // snapshot is already available; neither phase may consume a HOME press.
+        use duck_control::feetech_snapshot as snapshot;
+        struct StartingIo {
+            stage: Arc<AtomicU8>,
+            inner: FakeIo,
+        }
+        impl RobotIo for StartingIo {
+            fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
+                if self.stage.load(Ordering::Relaxed) == 0 {
+                    Err(duck_control::io::IoError::Simulated)
+                } else {
+                    self.inner.read()
+                }
+            }
+            fn write(
+                &mut self,
+                targets: &duck_control::JointTargets,
+            ) -> duck_control::io::Result<()> {
+                self.inner.write(targets)
+            }
+            fn set_gain(&mut self, gain: u16) -> duck_control::io::Result<()> {
+                self.inner.set_gain(gain)
+            }
+            fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
+                self.inner.set_torque(on)
+            }
+            fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> {
+                self.inner.reboot(id)
+            }
+            fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> {
+                self.inner.slow_sensors()
+            }
+            fn imu_ready(&self) -> bool {
+                self.stage.load(Ordering::Relaxed) >= 2
+            }
+            fn feetech_snapshot(&self) -> Option<snapshot::Snapshot> {
+                let ready = self.stage.load(Ordering::Relaxed) >= 2;
+                let metadata = Arc::new(snapshot::Metadata {
+                    configured_imu_profile: "legacy",
+                    backend: "feetech_ft6",
+                    imu_source: "bus",
+                    imu_bus: None,
+                    read_timing_revision: "test",
+                    motion_enabled: true,
+                    calibration_complete: true,
+                    imu_mount_verified: true,
+                    velocity_source: "test",
+                    velocity_rad_s_per_count: None,
+                    current_available: false,
+                    joints: Vec::new(),
+                });
+                Some(snapshot::Snapshot {
+                    metadata: metadata.clone(),
+                    dynamic: snapshot::Dynamic {
+                        servo_observations: duck_control::feetech::observations::Snapshot::empty(
+                            metadata.clone(),
+                        ),
+                        imu_observation: None,
+                        torque_enabled: false,
+                        torque_state_confirmed: Some(false),
+                        gain_mode: "test",
+                        sample_age_ms: None,
+                        imu_ready: ready,
+                        imu_sequence: None,
+                        imu_age_ms: None,
+                        imu_age_upper_bound_ms: None,
+                        imu_status: None,
+                        imu_reader: None,
+                        command_clamps_total: 0,
+                        partial_samples_total: 0,
+                        all_joints_fresh: self.stage.load(Ordering::Relaxed) > 0,
+                        stale_joint_ids: Default::default(),
+                        held_joint_ids: Default::default(),
+                        joints: snapshot::JointSamples {
+                            samples: Default::default(),
+                            metadata,
+                        },
+                        sync: Default::default(),
+                        telemetry: Default::default(),
+                        hd1910: snapshot::HdState {
+                            temporary_gains_applied: false,
+                            restore_pending: false,
+                        },
+                    },
+                    hd1910: duck_control::hd1910::State::default().diagnostics(),
+                    imu_fusion: None,
+                })
+            }
+        }
+        let mut params = Params::default();
+        params.bus.protocol = params::BusProtocol::Feetech;
+        params.policy.enabled = false;
+        params.audio.enabled = false;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        state.bus_status.store(Some(crate::CachedBusReport::shared(
+            serde_json::json!({"mode":"motion","phase":"configuring_bus"}),
+        )));
+        let intents = Arc::new(Intents::new());
+        let stage = Arc::new(AtomicU8::new(0));
+        let handle = tokio::spawn(control_loop(
+            StartingIo {
+                stage: stage.clone(),
+                inner: FakeIo::at(DEFAULT_POSITION).frozen(),
+            },
+            state.clone(),
+            intents.clone(),
+            params,
+            PathBuf::from("/nonexistent/robotd.toml"),
+            Duration::from_millis(2),
+            noop_poweroff(),
+        ));
+        for current in [0, 1] {
+            let before = state.ticks.load(Ordering::Relaxed);
+            stage.store(current, Ordering::Relaxed);
+            until(
+                || state.ticks.load(Ordering::Relaxed) >= before + 3,
+                Duration::from_secs(1),
+                "loop did not tick",
+            )
+            .await;
+            assert!(
+                state.bus_status.load().is_some(),
+                "stage {current} retired startup"
+            );
+            let init: proto::IntentResult = dispatch(
+                &state,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotInit,
+            )
+            .result_as()
+            .unwrap();
+            assert!(!init.accepted, "stage {current} accepted HOME");
+            assert_eq!(intents.take_power_request(), None);
+            assert!(
+                state.raw.latest.load().is_some(),
+                "test requires an already published native snapshot"
+            );
+            let line = ipc_response(
+                state.clone(),
+                serde_json::json!({
+                    "jsonrpc":"2.0","id":1,"method":"robot.busStatus"
+                }),
+            )
+            .await;
+            let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                response["result"]["phase"], "configuring_bus",
+                "stage {current} concealed startup behind raw snapshot"
+            );
+        }
+        stage.store(2, Ordering::Relaxed);
+        until(
+            || state.bus_status.load().is_none(),
+            Duration::from_secs(1),
+            "ready sensors did not retire startup",
+        )
+        .await;
+        let line = ipc_response(
+            state.clone(),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"robot.busStatus"
+            }),
+        )
+        .await;
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["result"]["phase"], "control");
+        let init: proto::IntentResult = dispatch(
+            &state,
+            &intents,
+            proto::Id::Number(1),
+            &proto::Call::RobotInit,
+        )
+        .result_as()
+        .unwrap();
+        assert!(init.accepted);
+        state.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn r17_old_home_feedback_cannot_enable() {
+        let state = r17_guard_state();
+        let intents = Intents::new();
+        let mut report = r17_home_report(0.0);
+        report.at -= Duration::from_millis(100);
+        state.home_start.store(Some(Arc::new(report)));
+        assert!(!r17_enable(&state, &intents, true, false).accepted);
+        assert!(!intents.enabled());
+    }
+
     /// The theremin ships **off**, and the refusal has to name the switch.
     ///
     /// The switch and a silent depth stream are different problems with the same symptom, and
@@ -7214,6 +9696,110 @@ mod tests {
             false,
             false,
         )
+    }
+
+    fn ipc_pair(
+        state: Arc<RobotState>,
+    ) -> (UnixStream, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let (client, server) = UnixStream::pair().expect("IPC socket pair");
+        let task = tokio::spawn(handle(state, Arc::new(Intents::new()), server));
+        (client, task)
+    }
+
+    async fn ipc_line(reader: &mut BufReader<UnixStream>) -> String {
+        let mut line = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("IPC reply within two seconds")
+            .expect("read IPC reply");
+        assert!(
+            read > 0 && line.ends_with('\n'),
+            "one complete NDJSON reply"
+        );
+        line
+    }
+
+    /// Use the real socket handler so envelope checks include route selection
+    /// and the bytes actually written, including commissioning's typed branch.
+    pub(super) async fn ipc_response(state: Arc<RobotState>, request: serde_json::Value) -> String {
+        let (mut client, task) = ipc_pair(state);
+        client
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("send IPC request");
+        let mut reader = BufReader::new(client);
+        let line = ipc_line(&mut reader).await;
+        drop(reader);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("IPC handler retires after EOF")
+            .expect("IPC task")
+            .expect("IPC handler");
+        line
+    }
+
+    /// A borrowed cache must keep the old wire shape and follow cache replacement,
+    /// including signed feedback, empty fields, large counters and escaped IDs.
+    #[tokio::test]
+    async fn motion_bus_status_preserves_wire_and_follows_replaced_cache() {
+        let state = Arc::new(state());
+        let reports = [
+            serde_json::json!({
+                "build": feetech_commissioning::BUILD,
+                "mode": "motion", "phase": "control", "cycle": u64::MAX,
+                "policy_enabled": false,
+                "native": {"joints": [{"id": 22, "position_raw": -4096,
+                    "position_rad": -0.0, "current_ma": null}],
+                    "last_error": "飞特 \"回包\"\n状态", "held_joint_ids": []}
+            }),
+            serde_json::json!({
+                "build": feetech_commissioning::BUILD,
+                "mode": "motion", "phase": "control", "cycle": 2,
+                "policy_enabled": true,
+                "native": {"joints": [], "last_error": null, "held_joint_ids": [22]}
+            }),
+            serde_json::Value::Null,
+        ];
+        for report in reports {
+            state
+                .bus_status
+                .store(Some(crate::CachedBusReport::shared(report.clone())));
+            for id in [proto::Id::Number(0), proto::Id::Text("状态\n\"22\"".into())] {
+                let expected = proto::Response::ok(Some(id.clone()), &report);
+                let line = ipc_response(
+                    Arc::clone(&state),
+                    serde_json::json!({"jsonrpc":"2.0", "id": id,
+                        "method":"robot.busStatus"}),
+                )
+                .await;
+                assert_eq!(
+                    line,
+                    format!("{}\n", serde_json::to_string(&expected).unwrap())
+                );
+            }
+        }
+    }
+
+    /// No cache must still be an error, never an apparently successful null report.
+    #[tokio::test]
+    async fn missing_bus_status_preserves_error_response() {
+        let id = proto::Id::Text("missing-report".into());
+        let expected = proto::Response::err(
+            Some(id.clone()),
+            proto::Error::new(
+                proto::code::INVALID_REQUEST,
+                "native bus report is not available in this mode",
+            ),
+        );
+        let line = ipc_response(
+            Arc::new(state()),
+            serde_json::json!({"jsonrpc":"2.0", "id":id, "method":"robot.busStatus"}),
+        )
+        .await;
+        assert_eq!(
+            line,
+            format!("{}\n", serde_json::to_string(&expected).unwrap())
+        );
     }
 
     /// A poweroff that powers nothing off — the loop under test must never reach the real
@@ -7364,6 +9950,47 @@ mod tests {
         off.policy.enabled = false;
         let none = PolicyNames::of(&off.policy.resolved());
         assert!(none.walk.is_none() && none.skills.is_empty());
+    }
+
+    #[tokio::test]
+    async fn r17_motion_reads_loaded_calibration_but_rejects_raw_mutations() {
+        let s = state();
+        let expected = serde_json::json!({"calibration_path":"/exact.toml","calibration":{"imu_mount_verified":true,"joints":[]}});
+        s.bus_calibration.store(Some(Arc::new(expected.clone())));
+        let answer = feetech_commissioning::dispatch(
+            &s,
+            proto::Id::Number(1),
+            serde_json::json!({"action":"calibration-status"}),
+        )
+        .await;
+        assert_eq!(serde_json::to_value(answer).unwrap()["result"], expected);
+        let rejected = feetech_commissioning::dispatch(
+            &s,
+            proto::Id::Number(2),
+            serde_json::json!({"action":"relax"}),
+        )
+        .await;
+        assert!(
+            serde_json::to_value(rejected).unwrap()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("commissioning mode")
+        );
+    }
+    #[test]
+    fn r17_home_hold_mouth_never_bypasses_startup_relax_fall_or_missing_sensors() {
+        assert!(mouth_intent_ready(true, false, true, true, false));
+        for flags in [
+            (false, false, true, true, false),
+            (true, true, true, true, false),
+            (true, false, false, true, false),
+            (true, false, true, false, false),
+            (true, false, true, true, true),
+        ] {
+            assert!(!mouth_intent_ready(
+                flags.0, flags.1, flags.2, flags.3, flags.4
+            ));
+        }
     }
 
     #[test]
@@ -7576,6 +10203,173 @@ mod tests {
             &proto::Call::RobotLaserTrack(proto::LaserTrackParams { active: true }),
         );
         assert_eq!(mode(&intents), None, "the laser switches soccer off");
+    }
+
+    /// Feetech: laser tracking switches on and off as on the official robot; autonomous soccer
+    /// and the duck on its own stay refused this round; manual soccer is the pad's and passes.
+    #[test]
+    fn feetech_tracks_the_laser_but_refuses_autonomy_and_keeps_manual_soccer() {
+        let mut state = state();
+        state.feetech = true;
+        let intents = Intents::new();
+        let call = |call| dispatch(&state, &intents, proto::Id::Number(1), &call);
+
+        for active in [true, false] {
+            let reply = call(proto::Call::RobotLaserTrack(proto::LaserTrackParams {
+                active,
+            }));
+            assert!(reply.error.is_none(), "laser {active}: {:?}", reply.error);
+            assert_eq!(intents.take_laser_request(), Some(active));
+        }
+        for request in [
+            proto::Call::RobotSoccer(proto::SoccerParams {
+                active: true,
+                autonomous: true,
+            }),
+            proto::Call::RobotAutonomous(proto::AutonomyParams { active: true }),
+        ] {
+            assert!(
+                !call(request)
+                    .result_as::<proto::IntentResult>()
+                    .unwrap()
+                    .accepted
+            );
+        }
+        assert!(!intents.soccer().active);
+        assert!(!intents.autonomous());
+        assert_eq!(intents.take_laser_request(), None);
+
+        let request = proto::Call::RobotSoccer(proto::SoccerParams {
+            active: true,
+            autonomous: false,
+        });
+        assert!(
+            call(request)
+                .result_as::<proto::IntentResult>()
+                .unwrap()
+                .accepted
+        );
+        assert!(intents.soccer().active);
+        assert!(!intents.soccer().autonomous);
+    }
+
+    /// What a backend reports in `control_features` is what `dispatch` does: a reported feature
+    /// is accepted, an unreported one refused — both read from `ControlFeatures`, so turning
+    /// Feetech autonomy on later moves the report and the refusal together. This round on
+    /// Feetech: laser tracking yes, autonomy no.
+    #[test]
+    fn control_features_say_what_dispatch_accepts() {
+        assert_eq!(
+            ControlFeatures::for_backend(true),
+            ControlFeatures {
+                laser_track: true,
+                autonomous: false
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(ControlFeatures::for_backend(true)).unwrap(),
+            serde_json::json!({"laser_track": true, "autonomous": false})
+        );
+        for feetech in [false, true] {
+            let mut state = state();
+            state.feetech = feetech;
+            let features = ControlFeatures::of(&state);
+            let intents = Intents::new();
+            let call = |call| dispatch(&state, &intents, proto::Id::Number(1), &call);
+
+            let laser = call(proto::Call::RobotLaserTrack(proto::LaserTrackParams {
+                active: true,
+            }))
+            .result_as::<proto::LaserTrackResult>()
+            .unwrap();
+            assert_eq!(
+                laser.accepted, features.laser_track,
+                "laser, feetech={feetech}"
+            );
+            assert_eq!(
+                intents.take_laser_request(),
+                features.laser_track.then_some(true)
+            );
+
+            let soccer = call(proto::Call::RobotSoccer(proto::SoccerParams {
+                active: true,
+                autonomous: true,
+            }))
+            .result_as::<proto::IntentResult>()
+            .unwrap();
+            assert_eq!(
+                soccer.accepted, features.autonomous,
+                "soccer, feetech={feetech}"
+            );
+            assert_eq!(intents.soccer().autonomous, features.autonomous);
+
+            let autonomy = call(proto::Call::RobotAutonomous(proto::AutonomyParams {
+                active: true,
+            }))
+            .result_as::<proto::IntentResult>()
+            .unwrap();
+            assert_eq!(
+                autonomy.accepted, features.autonomous,
+                "autonomy, feetech={feetech}"
+            );
+            assert_eq!(intents.autonomous(), features.autonomous);
+        }
+    }
+
+    /// Every report a Feetech `robot.busStatus` serves from the JSON caches — commissioning's
+    /// configuration error and bus wait, motion's bus configuration, the motion cache, the raw
+    /// stream's report — carries `control_features`; anywhere else the report is untouched.
+    /// (The typed commissioning snapshot is covered in `feetech_commissioning`.)
+    #[tokio::test]
+    async fn feetech_bus_reports_carry_control_features() {
+        let build = feetech_commissioning::BUILD;
+        let reports = [
+            serde_json::json!({"build": build, "mode": "commissioning",
+                "phase": "configuration_error", "configured_imu_profile": "legacy",
+                "error": "bad [bus]"}),
+            serde_json::json!({"build": build, "mode": "commissioning",
+                "phase": "waiting_for_bus", "configured_imu_profile": "legacy",
+                "error": "open /dev/ttyS2: No such file or directory"}),
+            serde_json::json!({"build": build, "mode": "motion", "phase": "configuring_bus"}),
+            serde_json::json!({"build": build, "mode": "motion", "phase": "control",
+                "cycle": 2, "policy_enabled": true,
+                "native": {"joints": [], "last_error": null, "held_joint_ids": [22]}}),
+        ];
+        let query = || serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"robot.busStatus"});
+        for feetech in [true, false] {
+            for report in &reports {
+                let mut state = state();
+                state.feetech = feetech;
+                state
+                    .bus_status
+                    .store(Some(crate::CachedBusReport::shared(report.clone())));
+                let reply: serde_json::Value =
+                    serde_json::from_str(&ipc_response(Arc::new(state), query()).await).unwrap();
+                let mut expected = report.clone();
+                if feetech {
+                    expected["control_features"] =
+                        serde_json::json!({"laser_track": true, "autonomous": false});
+                }
+                assert_eq!(reply["result"], expected, "feetech={feetech}");
+            }
+
+            let mut state = state();
+            state.feetech = feetech;
+            state.raw.publish(crate::raw_stream::tests::fixture(7));
+            let reply: serde_json::Value =
+                serde_json::from_str(&ipc_response(Arc::new(state), query()).await).unwrap();
+            assert_eq!(
+                reply["result"]["stability_revision"], "r16-startup.2",
+                "raw report served"
+            );
+            assert_eq!(
+                reply["result"].get("control_features"),
+                feetech
+                    .then(|| serde_json::json!({"laser_track": true, "autonomous": false}))
+                    .as_ref(),
+                "raw report, feetech={feetech}"
+            );
+        }
     }
 
     /// The duck on its own is a level `robot.autonomous` sets and `robot.mode` reads back — the
@@ -8697,7 +11491,10 @@ mod tests {
         // exists to avoid. Which detail arrives depends on the machine: the bogus path where
         // ONNX Runtime is installed, the runtime's own diagnosis where it is not.
         assert!(
-            reason.contains("definitely-not-a-policy.onnx") || reason.contains("ONNX Runtime"),
+            reason.contains("velstand.onnx")
+                || reason.contains("definitely-not-a-policy.onnx")
+                || reason.contains("/nonexistent/deployment-contract.json")
+                || reason.contains("ONNX Runtime"),
             "health must carry the underlying cause, got {reason:?}"
         );
         assert!(
@@ -8839,6 +11636,82 @@ mod tests {
         // ...and not confused with each other, or with the angles the robot is holding.
         assert_ne!(frame.velocities, frame.currents_ma);
         assert_ne!(frame.velocities, frame.joints);
+    }
+
+    /// Two consumers must share one immutable tick without changing the state
+    /// notification or turning the bounded, lossy queue into a growing history.
+    #[tokio::test]
+    async fn state_subscribers_share_frames_and_preserve_wire_and_queue_bound() {
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        params.audio.enabled = false;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/nonexistent/robotd.toml"),
+            false,
+            false,
+        ));
+        let mut first = state.state_tx.subscribe();
+        let mut second = state.state_tx.subscribe();
+        let (client_a, server_a) = ipc_pair(Arc::clone(&state));
+        let (client_b, server_b) = ipc_pair(Arc::clone(&state));
+        let mut client_a = BufReader::new(client_a);
+        let mut client_b = BufReader::new(client_b);
+        for (client, hz) in [(&mut client_a, 20), (&mut client_b, 50)] {
+            let request = serde_json::json!({"jsonrpc":"2.0", "id":1,
+                "method":"robot.subscribe", "params":{"hz":hz}});
+            client
+                .get_mut()
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let reply: proto::Response = serde_json::from_str(&ipc_line(client).await).unwrap();
+            assert_eq!(reply.result.as_ref().unwrap()["accepted"], true);
+        }
+        assert_eq!(state.state_tx.receiver_count(), 4);
+
+        let control = tokio::spawn(control_loop(
+            FakeIo::at(DEFAULT_POSITION),
+            Arc::clone(&state),
+            Arc::new(Intents::new()),
+            params,
+            PathBuf::from("/nonexistent/robotd.toml"),
+            Duration::from_millis(20),
+            noop_poweroff(),
+        ));
+        let frame_a = tokio::time::timeout(Duration::from_secs(2), first.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let frame_b = second.recv().await.unwrap();
+        state.shutdown.store(true, Ordering::Relaxed);
+        control.await.unwrap();
+        assert!(
+            Arc::ptr_eq(&frame_a, &frame_b),
+            "the same control tick is shared"
+        );
+        let expected = format!(
+            "{}\n",
+            serde_json::to_string(&proto::Request::notify_state(frame_a.as_ref())).unwrap()
+        );
+        assert_eq!(ipc_line(&mut client_a).await, expected);
+        assert_eq!(ipc_line(&mut client_b).await, expected);
+        drop(client_a);
+        drop(client_b);
+        server_a.abort();
+        server_b.abort();
+        let _ = server_a.await;
+        let _ = server_b.await;
+
+        let mut stalled = state.state_tx.subscribe();
+        for _ in 0..=STATE_BUFFER {
+            state.state_tx.send(Arc::clone(&frame_a)).unwrap();
+        }
+        assert!(matches!(
+            stalled.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(1))
+        ));
+        assert!(Arc::ptr_eq(&stalled.try_recv().unwrap(), &frame_a));
     }
 
     /// A backend with no servos must report *nothing*, not a robot at rest.
@@ -8989,7 +11862,7 @@ mod tests {
     }
 
     /// Run the loop over one backend until it publishes a frame, and stop it.
-    async fn a_frame_from(io: FakeIo, params: Params) -> proto::RobotState {
+    async fn a_frame_from(io: FakeIo, params: Params) -> Arc<proto::RobotState> {
         let params = Params {
             policy: params::PolicyParams {
                 enabled: false,
@@ -9423,8 +12296,11 @@ mod tests {
             port: "/dev/definitely-not-a-bus".into(),
             ..Default::default()
         };
-        let handle =
-            tokio::spawn(async move { open_bus_waiting(&nowhere, &waiter_state).await.is_none() });
+        let handle = tokio::spawn(async move {
+            open_bus_waiting(&nowhere, None, &waiter_state)
+                .await
+                .is_none()
+        });
 
         // Bounded, so a regression fails rather than hanging CI.
         for _ in 0..10_000 {
@@ -9442,6 +12318,111 @@ mod tests {
 
         s.shutdown.store(true, Ordering::Relaxed);
         assert!(handle.await.unwrap(), "must give up only on shutdown");
+    }
+
+    /// A bad servo-test-parameters.json stops motion startup before the UART is opened: the
+    /// bus status is waiting_for_bus and names the file. Without the file, or with a good one,
+    /// the same start goes on to the port (which does not exist here).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bad_servo_parameters_file_waits_for_the_bus_before_the_port_is_opened() {
+        let dir = std::env::temp_dir().join(format!(
+            "robotd-servo-parameters-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let calibration = dir.join("hd1910-calibration.toml");
+        std::fs::write(
+            &calibration,
+            include_str!("../../packaging/hd1910-calibration.robot.toml"),
+        )
+        .unwrap();
+        let bus = params::Bus {
+            protocol: params::BusProtocol::Feetech,
+            feetech_calibration: Some(calibration),
+            port: "/dev/definitely-not-a-bus".into(),
+            ..Default::default()
+        };
+        let waiting_error = |file: Option<&str>| {
+            let parameters = dir.join("servo-test-parameters.json");
+            match file {
+                Some(text) => std::fs::write(&parameters, text).unwrap(),
+                None => std::fs::remove_file(&parameters).unwrap_or(()),
+            }
+            let s = RobotState::new(
+                &Params::default(),
+                std::path::Path::new("/test/robotd.toml"),
+                false,
+                false,
+            );
+            assert!(
+                open_bus(&bus, s.board, None, 0, &mut Vec::new(), &mut None, Some(&s)).is_none()
+            );
+            let status = s.bus_status.load_full().expect("waiting status");
+            assert_eq!(status["phase"], "waiting_for_bus");
+            status["error"].as_str().unwrap().to_owned()
+        };
+        let bad = waiting_error(Some(r#"{"kp":33,"kd":0,"torque_limit":681}"#));
+        assert!(bad.contains("servo test P must be 1..=32"), "{bad}");
+        for file in [Some(r#"{"kp":3,"kd":0,"torque_limit":681}"#), None] {
+            let error = waiting_error(file);
+            assert!(!error.contains("servo test"), "{error}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configured_qinmo_profile_is_visible_when_discovery_cannot_start() {
+        let directory = tempfile::tempdir().unwrap();
+        let calibration = directory.path().join("calibration.toml");
+        std::fs::write(
+            &calibration,
+            include_str!("../../packaging/hd1910-calibration.robot.toml"),
+        )
+        .unwrap();
+        let bus = params::Bus {
+            protocol: params::BusProtocol::Feetech,
+            imu_profile: params::ImuBusProfile::Qinmo,
+            feetech_calibration: Some(calibration),
+            port: "/dev/definitely-not-a-qinmo-bus".into(),
+            ..Default::default()
+        };
+        let state = RobotState::new(
+            &Params::default(),
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        assert!(
+            open_bus(
+                &bus,
+                state.board,
+                None,
+                0,
+                &mut Vec::new(),
+                &mut None,
+                Some(&state)
+            )
+            .is_none()
+        );
+        let report = state.bus_status.load_full().unwrap();
+        assert_eq!(report["configured_imu_profile"], "qinmo");
+        assert!(report.get("imu_bus").is_none());
+        let calibration = state.bus_calibration.load_full().unwrap();
+        assert_eq!(calibration["configured_imu_profile"], "qinmo");
+        assert_eq!(calibration["imu_source"], "bus");
+        assert_eq!(calibration["imu_mount"]["verified"], false);
+        assert!(
+            calibration["imu_binding_validation"]
+                .as_str()
+                .unwrap()
+                .contains("discovery")
+        );
     }
 
     /// A silent bus must be *degraded*, not unhealthy: it reports the same before and after
@@ -9551,6 +12532,64 @@ mod tests {
             vec!["/srv/mine.onnx".to_string()],
             "the six slots resolving to release defaults are not this check's business"
         );
+    }
+
+    /// control.48's `custom_only`: a self-trained walk without its deployment contract turns
+    /// the policy off; it never falls back to the stock walk.
+    #[test]
+    fn custom_only_missing_export_disables_walk_without_stock_fallback() {
+        let mut policy = params::PolicyParams {
+            custom_only: true,
+            walk: Some("/nonexistent/selftrained/policy.onnx".into()),
+            ..Default::default()
+        };
+        let mut errors = SlotErrors::default();
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |_| Ok(()));
+        assert!(!policy.enabled);
+        assert_eq!(
+            policy.walk.as_deref(),
+            Some(std::path::Path::new("/nonexistent/selftrained/policy.onnx"))
+        );
+        assert!(errors.get(Slot::Walk).is_some());
+    }
+
+    /// Any other slot whose export is missing, or will not load, is switched off (`"none"`),
+    /// not put back on the stock model; a good walk keeps the policy on.
+    #[test]
+    fn custom_only_missing_optional_export_disables_that_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = |name: &str| {
+            let model = dir.path().join(name);
+            std::fs::create_dir_all(&model).unwrap();
+            std::fs::write(model.join("deployment-contract.json"), b"{}").unwrap();
+            model.join("policy.onnx")
+        };
+        let walk = export("walk");
+        let kick = export("kick_left");
+        let mut policy = params::PolicyParams {
+            custom_only: true,
+            walk: Some(walk.clone()),
+            stand: Some("/nonexistent/getup.onnx".into()),
+            kick_left: Some(kick.clone()),
+            ..Default::default()
+        };
+        let mut errors = SlotErrors::default();
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |path| {
+            if path == kick {
+                Err(shape_error(&path.display().to_string()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(policy.enabled);
+        assert_eq!(policy.walk, Some(walk));
+        assert_eq!(policy.stand, Some("none".into()));
+        assert_eq!(policy.kick_left, Some("none".into()));
+        assert!(policy.resolved().stand.is_none(), "no stock stand behind it");
+        assert!(policy.resolved().kick_left.is_none(), "no stock kick behind it");
+        assert!(errors.get(Slot::Stand).is_some());
+        assert!(errors.get(Slot::KickLeft).is_some());
+        assert!(errors.get(Slot::Walk).is_none());
     }
 
     /// **The health-gate rule.** A slot running its default because somebody's override went
@@ -10958,6 +13997,7 @@ mod tests {
             from: DEFAULT_POSITION,
             gain: 30,
             since,
+            feetech: false,
         };
 
         assert_eq!(rest.target(since), DEFAULT_POSITION);
@@ -10980,6 +14020,32 @@ mod tests {
         assert!(!rest.done(since + REST_RAMP));
         assert!(!rest.done(since + REST_RAMP + REST_HOLD - Duration::from_millis(1)));
         assert!(rest.done(since + REST_RAMP + REST_HOLD));
+    }
+
+    /// Feetech keeps control.48's ending: no ramp to the official rest pose (measured on the
+    /// official servos, never tried on HD-1910s). The seat the sit ended on is held and the ramp
+    /// is done at once, so torque goes on the next tick.
+    #[test]
+    fn feetech_skips_the_rest_pose_and_ends_on_the_seat() {
+        let since = Instant::now();
+        let mut seat = DEFAULT_POSITION;
+        seat[3] += 0.7;
+        let rest = RestRamp {
+            from: seat,
+            gain: 30,
+            since,
+            feetech: true,
+        };
+        for at in [
+            since,
+            since + REST_RAMP / 2,
+            since + REST_RAMP,
+            since + REST_RAMP + REST_HOLD,
+        ] {
+            assert_eq!(rest.target(at), seat, "never moves toward REST_POSITION");
+        }
+        assert_ne!(seat, duck_control::REST_POSITION);
+        assert!(rest.done(since), "no ramp and no hold before torque goes");
     }
 
     /// The ramp itself, which is the part that decides whether a robot stands up or snaps.
@@ -11516,3 +14582,17 @@ mod tests {
         assert!((ema - 0.65).abs() < 1e-12, "{}", ema);
     }
 }
+
+#[cfg(test)]
+mod feetech_r9_tests;
+
+#[cfg(test)]
+mod feetech_recovery_tests;
+
+#[cfg(test)]
+mod feetech_reload_tests;
+#[cfg(test)]
+mod image15_consumer_tests;
+
+#[cfg(test)]
+mod stability_tests;

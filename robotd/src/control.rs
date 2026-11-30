@@ -213,6 +213,8 @@ pub struct Controller {
     policy: Policy,
     tuning: Tuning,
     skills: SkillTuning,
+    // Rebuilt with every successful controller replacement, never on a tick.
+    loaded_models: std::sync::Arc<serde_json::Value>,
     /// Raw previous policy output, which the observation feeds back. Raw, not scaled: the
     /// policy was trained observing its own output, not the actuator command derived from
     /// it. Shared across every network, as the prototype shares it.
@@ -241,14 +243,60 @@ pub struct Controller {
     auto_rise: bool,
     /// The network the last [`Self::step`] ran. `None` before the first.
     last_net: Option<Net>,
+    applied_action_scale: Option<f64>,
+    applied_target_filters: Option<(f64, f64)>,
+    contract_previous: Option<[f64; NUM_JOINTS]>,
+    /// A held pose is converted once the next tick resolves its network and voltage scale.
+    pending_pose: Option<[f64; NUM_JOINTS]>,
 }
 
 impl Controller {
+    #[allow(dead_code)] // Read-only contract APIs are integrated by the later daemon slice.
+    pub fn applied_action_scale(&self) -> Option<f64> {
+        self.applied_action_scale
+    }
+    #[allow(dead_code)]
+    pub fn active_target_filters(&self) -> (f64, f64) {
+        self.applied_target_filters.unwrap_or((
+            self.tuning.head_lowpass.unwrap_or(1.0),
+            self.tuning.legs_lowpass.unwrap_or(1.0),
+        ))
+    }
+    #[allow(dead_code)]
+    pub fn active_uniform_profile(&self) -> bool {
+        self.applied_action_scale.is_some()
+            && self.last_net == Some(Net::Walk)
+            && self
+                .policy
+                .contract(Net::Walk)
+                .is_some_and(|c| c.runtime_execution_profile.is_some())
+    }
+    #[allow(dead_code)] // Existing read-only view, also used by model cache regression tests.
+    /// Fixed slots occupy the root; every user-named skill lives under `skills`.
+    /// This includes built-ins such as `skills.roulade` and names equal to a fixed slot.
+    pub fn loaded_models(&self) -> &serde_json::Value {
+        &self.loaded_models
+    }
+    #[allow(dead_code)]
+    pub fn loaded_models_shared(&self) -> std::sync::Arc<serde_json::Value> {
+        self.loaded_models.clone()
+    }
+    #[allow(dead_code)]
+    pub fn active_model(&self) -> Option<&duck_control::policy::LoadedModel> {
+        self.last_net.and_then(|n| self.policy.loaded_model(n))
+    }
     pub fn new(policy: Policy, tuning: Tuning, skills: SkillTuning) -> Self {
+        // Skill names are user data and may equal any fixed slot, including "skills".
+        let mut loaded_models = serde_json::json!({"walk":policy.loaded_model(Net::Walk),"stand":policy.loaded_model(Net::Stand),"sitstand":policy.loaded_model(Net::SitStand),"ground_pick":policy.loaded_model(Net::GroundPick),"skills":{}});
+        for (index, skill) in skills.skills.iter().enumerate() {
+            loaded_models["skills"][&skill.name] =
+                serde_json::json!(policy.loaded_model(Net::Skill(index)));
+        }
         Self {
             policy,
             tuning,
             skills,
+            loaded_models: std::sync::Arc::new(loaded_models),
             last_action: [0.0; ACTION_LEN],
             previous: None,
             ground_pick: None,
@@ -257,6 +305,10 @@ impl Controller {
             sit_settle: 0.0,
             auto_rise: false,
             last_net: None,
+            applied_action_scale: None,
+            applied_target_filters: None,
+            contract_previous: None,
+            pending_pose: None,
         }
     }
 
@@ -301,6 +353,10 @@ impl Controller {
         self.sit_settle = from.sit_settle;
         self.auto_rise = from.auto_rise;
         self.last_net = from.last_net;
+        self.applied_action_scale = from.applied_action_scale;
+        self.applied_target_filters = from.applied_target_filters;
+        self.contract_previous = from.contract_previous;
+        self.pending_pose = from.pending_pose;
     }
 
     /// Reset the feedback state.
@@ -312,6 +368,18 @@ impl Controller {
         self.policy.reset();
         self.last_action = [0.0; ACTION_LEN];
         self.previous = None;
+        self.contract_previous = None;
+        self.applied_action_scale = None;
+        self.applied_target_filters = None;
+        self.last_net = None;
+        self.pending_pose = None;
+    }
+
+    /// R17 explicitly returning HOME ends the skill as well as its inference episode.
+    /// Ordinary resets after a sensor pause or a policy reload still preserve the seat.
+    #[allow(dead_code)] // The later HOME lifecycle integration calls this explicit reset.
+    pub fn reset_for_home(&mut self) {
+        self.forget();
     }
 
     /// The policy was stopped on purpose: end whatever move is in flight, and keep the seat.
@@ -383,6 +451,19 @@ impl Controller {
         self.ground_pick.is_some()
             || self.active.is_some()
             || matches!(self.sit, Sit::Rising { .. })
+    }
+
+    /// HOME-origin recovery must stop before `step` expires the skill into Walk.
+    #[allow(dead_code)] // The later HOME recovery integration checks its selected window.
+    pub fn skill_has_time(&self, name: &str) -> bool {
+        self.active.is_some_and(|active| {
+            active.remaining > 0.0
+                && self
+                    .skills
+                    .skills
+                    .get(active.index)
+                    .is_some_and(|s| s.name == name)
+        })
     }
 
     /// Start a one-shot ground pick. Refused while any other move runs or the robot is
@@ -514,13 +595,15 @@ impl Controller {
     /// [`Self::reset`] zeroes the previous action and drops the low-pass anchor, which is right
     /// for a robot standing at home — a zero action *is* the home pose — and wrong for one held
     /// anywhere else: the network would observe "I just commanded home" from a seat, and its
-    /// first targets would go out unfiltered. Here the previous action is the offset that would
-    /// have produced `pose` (the sitstand network runs at action scale 1), and the filter starts
-    /// from it.
+    /// first targets would go out unfiltered. Legacy sitstand uses its scale-1 offset. A
+    /// contract model resolves the inverse mapping on the next step, when its selected home,
+    /// runtime profile and voltage multiplier are known. Both target filters start at the hold.
     pub fn seed_from_pose(&mut self, pose: &[f64; NUM_JOINTS]) {
         let offsets: [f64; NUM_JOINTS] = std::array::from_fn(|j| pose[j] - DEFAULT_POSITION[j]);
         self.last_action = Observation::gather_action(&offsets);
         self.previous = Some(*pose);
+        self.contract_previous = Some(*pose);
+        self.pending_pose = Some(*pose);
     }
 
     /// One tick.
@@ -538,6 +621,10 @@ impl Controller {
         dt: f64,
         scale_mult: f64,
     ) -> Result<Step, PolicyError> {
+        // Failed inference holds in the caller: a previous frame's action mapping
+        // must not be reported as though this attempt produced a new command.
+        self.applied_action_scale = None;
+        self.applied_target_filters = None;
         // Expire windows first, so a tick after the deadline runs the next thing rather
         // than one more frame of a finished move — the prototype checks its timers at the
         // same point relative to inference.
@@ -650,19 +737,36 @@ impl Controller {
             }
         };
 
-        self.last_net = Some(net);
-
-        let observation = Observation::build(
-            &sensors.imu,
-            &sensors.positions,
-            &sensors.velocities,
-            &DEFAULT_POSITION,
-            &self.last_action,
-            &effective,
-        );
-
-        let action = self.policy.infer(&observation, net)?;
-        self.last_action = action;
+        let contract = self.policy.contract(net);
+        let home = contract.map_or(DEFAULT_POSITION, |c| c.home);
+        let contract_scale = contract.map_or(1.0, |c| c.scale);
+        let training_action_scale = contract.map_or(1.0, |c| c.training_action_scale);
+        let uses_global_scale = contract.is_some_and(|c| c.uses_global_action_scale());
+        let ema_old_weight = contract.map_or(0.0, |c| c.ema_old_weight);
+        let target_filter_passthrough = contract.is_some_and(|c| c.target_filter_passthrough);
+        let unfiltered_joint_walk =
+            net == Net::Walk && contract.is_some_and(|c| c.is_unfiltered_joint_walk());
+        let uniform = if net == Net::Walk {
+            contract
+                .and_then(|c| c.runtime_execution_profile.as_ref())
+                .map(|p| (p.action_scale, p.head_lowpass, p.legs_lowpass))
+        } else {
+            None
+        };
+        // Each roller network owns its exported runtime scale/filter. Crouch's
+        // deployment EMA differs from its unfiltered training data; switching back
+        // to swizzle or spin must immediately recover those models' coefficients.
+        let execution = uniform.or_else(|| contract.and_then(|c| c.roller_execution));
+        if self.last_net != Some(net)
+            && contract.is_some_and(|c| c.roller_execution.is_some())
+            && self.pending_pose.is_none()
+        {
+            self.previous = None;
+            self.contract_previous = None;
+        }
+        let body_padding = contract.is_some_and(|c| c.body_padding);
+        let effective =
+            contract.map_or(effective, |c| c.clamp_command(effective, net == Net::Walk));
 
         // Scale and gain follow the active state, recomputed every tick. "Standing tuning"
         // applies whenever the *effective* command is inside the standing threshold and the
@@ -708,26 +812,99 @@ impl Controller {
                 },
             ),
             _ if standing_tuned => (
-                self.tuning.standing_action_scale,
+                if uses_global_scale {
+                    self.tuning.action_scale
+                } else {
+                    self.tuning.standing_action_scale
+                },
                 (self.tuning.gain as f64 * self.tuning.standing_gain_ratio).round() as u16,
             ),
             _ => (self.tuning.action_scale, self.tuning.gain),
         };
-        let scale = scale * scale_mult;
+        // The student's declared training mapping remains its no-override baseline.
+        // A separately declared uniform profile is the user's explicit runtime choice:
+        // walking, holding and recovery use the same arithmetic, without a phase gate.
+        let base_scale = execution.map_or_else(
+            || {
+                if unfiltered_joint_walk {
+                    training_action_scale
+                } else {
+                    scale
+                }
+            },
+            |(scale, _, _)| scale,
+        );
+        let (head_filter, legs_filter) = execution.map_or_else(
+            || {
+                if target_filter_passthrough {
+                    (1.0, 1.0)
+                } else {
+                    (
+                        self.tuning.head_lowpass.unwrap_or(1.0),
+                        self.tuning.legs_lowpass.unwrap_or(1.0),
+                    )
+                }
+            },
+            |(_, head, legs)| (head, legs),
+        );
+        let runtime_scale = base_scale * scale_mult;
+        let scale = contract_scale * runtime_scale;
+
+        // The held pose precedes this inference, so use this tick's complete mapping.
+        // Filtered/scaled outputs are never fed back during ordinary operation.
+        let seeded_action = if let Some(pose) = self.pending_pose.filter(|_| contract.is_some()) {
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(PolicyError::Inference(
+                    "cannot seed a held pose with a non-positive action scale".into(),
+                ));
+            }
+            let offsets = std::array::from_fn(|j| (pose[j] - home[j]) / scale);
+            Some(Observation::gather_action(&offsets))
+        } else {
+            None
+        };
+        let mut observation = Observation::build(
+            &sensors.imu,
+            &sensors.positions,
+            &sensors.velocities,
+            &home,
+            seeded_action.as_ref().unwrap_or(&self.last_action),
+            &effective,
+        );
+
+        if body_padding {
+            observation = observation.with_body_padding();
+        }
+        let action = self.policy.infer(&observation, net)?;
+        self.last_net = Some(net);
+        self.last_action = action;
+        self.pending_pose = None;
+        self.applied_action_scale = Some(runtime_scale);
+        self.applied_target_filters = Some((head_filter, legs_filter));
 
         let offsets = Observation::scatter_action(&action);
         let mut targets = [0.0; NUM_JOINTS];
         for joint in 0..NUM_JOINTS {
-            targets[joint] = DEFAULT_POSITION[joint] + scale * offsets[joint];
+            targets[joint] = home[joint] + scale * offsets[joint];
         }
 
+        if ema_old_weight > 0.0 {
+            let previous = self.contract_previous.unwrap_or(home);
+            for joint in 0..NUM_JOINTS {
+                targets[joint] =
+                    ema_old_weight * previous[joint] + (1.0 - ema_old_weight) * targets[joint];
+            }
+        }
+        self.contract_previous = Some(targets);
         if let Some(previous) = self.previous {
-            if let Some(alpha) = self.tuning.head_lowpass {
+            if head_filter < 1.0 {
+                let alpha = head_filter;
                 for joint in HEAD_JOINTS {
                     targets[joint] = alpha * targets[joint] + (1.0 - alpha) * previous[joint];
                 }
             }
-            if let Some(alpha) = self.tuning.legs_lowpass {
+            if legs_filter < 1.0 {
+                let alpha = legs_filter;
                 for (joint, target) in targets.iter_mut().enumerate() {
                     if HEAD_JOINTS.contains(&joint) || joint == duck_control::model::MOUTH_INDEX {
                         continue;
@@ -767,6 +944,279 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn roller_first_step_keeps_explicit_held_pose_filter_anchors() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../packaging/roller/crouch/policy.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../duck-control/tests/fixtures/feedforward.onnx"),
+                ground_pick: Some(path),
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let home = policy.contract(Net::GroundPick).unwrap().home;
+        let mut c = Controller::new(policy, Tuning::default(), SkillTuning::default());
+        c.start_ground_pick().unwrap();
+        let held = std::array::from_fn(|j| home[j] + 0.13 + j as f64 * 0.01);
+        c.seed_from_pose(&held);
+        let sensors = duck_control::Sensors {
+            positions: held,
+            ..Default::default()
+        };
+        let step = c
+            .step(&sensors, &Command::default(), false, 0.02, 1.1)
+            .unwrap();
+        let offsets = Observation::scatter_action(&c.last_action);
+        for j in 0..NUM_JOINTS {
+            let alpha = if HEAD_JOINTS.contains(&j) {
+                0.5
+            } else if j == duck_control::model::MOUTH_INDEX {
+                1.0
+            } else {
+                0.7
+            };
+            let expected = alpha * (home[j] + 0.8 * 1.1 * offsets[j]) + (1.0 - alpha) * held[j];
+            assert!(
+                (step.targets[j] - expected).abs() < 1e-9,
+                "held pose anchor for joint {j}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn skill_metadata_names_cannot_overwrite_fixed_policy_slots() {
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duck-control/tests/fixtures");
+        for name in [
+            "walk",
+            "stand",
+            "sitstand",
+            "ground_pick",
+            "skills",
+            "roulade",
+        ] {
+            let policy = Policy::load(
+                &duck_control::policy::PolicyPaths {
+                    walk: fixtures.join("lstm.onnx"),
+                    skills: vec![fixtures.join("feedforward.onnx")],
+                    ..Default::default()
+                },
+                0.05,
+            )
+            .unwrap();
+            let walk = serde_json::to_value(policy.loaded_model(Net::Walk)).unwrap();
+            let skill = serde_json::to_value(policy.loaded_model(Net::Skill(0))).unwrap();
+            let c = Controller::new(
+                policy,
+                Tuning::default(),
+                SkillTuning {
+                    skills: vec![robotd_params::SkillDef {
+                        name: name.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                c.loaded_models()["walk"],
+                walk,
+                "fixed walk identity when a skill is named {name}"
+            );
+            assert!(c.loaded_models()["stand"].is_null());
+            assert!(c.loaded_models()["sitstand"].is_null());
+            assert!(c.loaded_models()["ground_pick"].is_null());
+            assert_eq!(
+                c.loaded_models()["skills"][name],
+                skill,
+                "skill identity for {name}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn seeding_contract_pose_uses_selected_home_and_full_runtime_scale() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../policies/walk");
+        let temporary = tempfile::tempdir().unwrap();
+        for name in [
+            "policy.onnx",
+            "manifest.json",
+            "deployment-contract.json",
+            "deployment-runtime.json",
+            "deployment-execution.json",
+        ] {
+            std::fs::copy(source.join(name), temporary.path().join(name)).unwrap();
+        }
+        let contract_path = temporary.path().join("deployment-contract.json");
+        let mut contract: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&contract_path).unwrap()).unwrap();
+        for joint in contract["model"]["joints"].as_array_mut().unwrap() {
+            if let Some(home) = joint["home_rad"].as_f64() {
+                joint["home_rad"] = serde_json::json!(home + 0.23);
+            }
+        }
+        std::fs::write(&contract_path, serde_json::to_vec(&contract).unwrap()).unwrap();
+        let profile_path = temporary.path().join("deployment-execution.json");
+        let mut profile: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&profile_path).unwrap()).unwrap();
+        profile["action_scale"] = serde_json::json!(1.3);
+        std::fs::write(profile_path, serde_json::to_vec(&profile).unwrap()).unwrap();
+        let paths = duck_control::policy::PolicyPaths {
+            walk: temporary.path().join("policy.onnx"),
+            ..Default::default()
+        };
+        let mut reference = Policy::load(&paths, 0.05).unwrap();
+        let contract = reference.contract(Net::Walk).unwrap().clone();
+        let mut c = Controller::new(
+            Policy::load(&paths, 0.05).unwrap(),
+            Tuning::default(),
+            SkillTuning::default(),
+        );
+        let pose = std::array::from_fn(|j| contract.home[j] + 0.13 + j as f64 * 0.01);
+        c.seed_from_pose(&pose);
+        let offsets = std::array::from_fn(|j| (pose[j] - contract.home[j]) / (1.3 * 1.1));
+        let previous_action = Observation::gather_action(&offsets);
+        let sensors = duck_control::Sensors {
+            positions: pose,
+            ..Default::default()
+        };
+        let mut obs = Observation::build(
+            &sensors.imu,
+            &pose,
+            &sensors.velocities,
+            &contract.home,
+            &previous_action,
+            &Command::default(),
+        );
+        if contract.body_padding {
+            obs = obs.with_body_padding();
+        }
+        let expected_action = reference.infer(&obs, Net::Walk).unwrap();
+        let step = c
+            .step(&sensors, &Command::default(), false, 0.02, 1.1)
+            .unwrap();
+        assert_eq!(
+            c.last_action, expected_action,
+            "held pose must be inverted in the active model's units"
+        );
+        let offsets = Observation::scatter_action(&expected_action);
+        for j in 0..NUM_JOINTS {
+            let alpha = if HEAD_JOINTS.contains(&j) {
+                0.5
+            } else if j == duck_control::model::MOUTH_INDEX {
+                1.0
+            } else {
+                0.7
+            };
+            let expected =
+                alpha * (contract.home[j] + 1.3 * 1.1 * offsets[j]) + (1.0 - alpha) * pose[j];
+            assert!((step.targets[j] - expected).abs() < 1e-9, "joint {j}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn returning_home_discards_pending_auto_rise_and_all_move_feedback() {
+        let mut c = full_controller();
+        c.settle_then_rise();
+        tick(&mut c, 0.1);
+        c.reset_for_home();
+        assert_eq!(c.sit, Sit::Up);
+        assert_eq!(c.sit_settle, 0.0);
+        assert!(!c.auto_rise);
+        assert!(!c.busy());
+        assert!(c.last_net.is_none());
+        assert!(c.previous.is_none());
+        assert_eq!(c.last_action, [0.0; ACTION_LEN]);
+        tick(&mut c, 3.5);
+        assert_eq!(c.sit, Sit::Up);
+        assert_eq!(c.last_net, Some(Net::Walk));
+        c.start_skill(1).unwrap();
+        assert!(c.skill_has_time("roulade"));
+        assert!(!c.skill_has_time("kick_left"));
+        tick(&mut c, 0.1);
+        c.reset_for_home();
+        assert!(!c.skill_has_time("roulade"));
+        tick(&mut c, 0.02);
+        assert_eq!(c.last_net, Some(Net::Walk));
+        assert!(!c.busy());
+    }
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn cached_model_metadata_refreshes_on_reload_without_changing_active_state() {
+        // Swapping an inactive slot preserves the active network's memory, but
+        // must publish the replacement slot's identity rather than an old cache.
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duck-control/tests/fixtures");
+        let make = |stand: &str| {
+            Controller::new(
+                Policy::load(
+                    &duck_control::policy::PolicyPaths {
+                        walk: fixtures.join("lstm.onnx"),
+                        stand: Some(fixtures.join(stand)),
+                        ..Default::default()
+                    },
+                    0.05,
+                )
+                .unwrap(),
+                Tuning::default(),
+                SkillTuning::default(),
+            )
+        };
+        let mut old = make("feedforward.onnx");
+        let sensors = duck_control::Sensors::default();
+        let command = Command {
+            twist: [0.3, 0.0, 0.0],
+            ..Default::default()
+        };
+        let before = old.loaded_models().clone();
+        let shared_before = old.loaded_models_shared();
+        assert_eq!(shared_before.as_ref(), &before);
+        old.step(&sensors, &command, false, 0.02, 1.0).unwrap();
+        assert_eq!(old.loaded_models(), &before);
+        assert!(std::sync::Arc::ptr_eq(
+            &shared_before,
+            &old.loaded_models_shared()
+        ));
+        assert!(std::ptr::eq(
+            old.active_model().unwrap(),
+            old.policy.loaded_model(Net::Walk).unwrap()
+        ));
+        let mut replacement = make("lstm_changed.onnx");
+        replacement.carry_over(&old);
+        let after = replacement.loaded_models().clone();
+        assert!(!std::sync::Arc::ptr_eq(
+            &shared_before,
+            &replacement.loaded_models_shared()
+        ));
+        assert_eq!(after["walk"], before["walk"]);
+        assert_ne!(after["stand"]["sha256"], before["stand"]["sha256"]);
+        assert_eq!(
+            after["stand"]["path"],
+            serde_json::json!(fixtures.join("lstm_changed.onnx"))
+        );
+        assert!(after["sitstand"].is_null() && after["ground_pick"].is_null());
+        assert_eq!(
+            old.step(&sensors, &command, false, 0.02, 1.0)
+                .unwrap()
+                .targets,
+            replacement
+                .step(&sensors, &command, false, 0.02, 1.0)
+                .unwrap()
+                .targets
+        );
+        replacement.reset_for_home();
+        assert!(replacement.active_model().is_none());
+        assert_eq!(replacement.loaded_models(), &after);
+    }
 
     #[test]
     #[ignore = "requires ONNX Runtime >= 1.23"]
@@ -1022,3 +1472,11 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "migration_joint_uniform_tests.rs"]
+mod migration_joint_uniform_tests;
+
+#[cfg(test)]
+#[path = "migration_unfiltered_skill_tests.rs"]
+mod migration_unfiltered_skill_tests;

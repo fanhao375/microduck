@@ -102,4 +102,66 @@ mod tests {
         let media = load(&path, true).media;
         assert_eq!(media.quality.fps(), 15);
     }
+
+    /// `/etc/robot/robotd.toml` exactly as a 1104 replica card carries it: the old daemon's whole
+    /// commented template, with `[media] source = "test"` the one live media key.
+    fn card_1104() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/card-1104-etc-robot-robotd.toml")
+    }
+
+    /// **The card's file is read, not replaced by the defaults.** `load` falls back to the defaults
+    /// on a file it cannot use — and the default source is the camera, which on a card with no
+    /// camera is a `mediad` that will not start. So `source = "test"` coming through is the proof
+    /// that the old file parsed and validated, not just that something streamed.
+    #[test]
+    fn the_1104_card_file_is_read_as_written() {
+        let path = card_1104();
+        let text = std::fs::read_to_string(&path).expect("the fixture");
+        let (_, ignored) = Params::parse(&text).expect("the card's file parses");
+        eprintln!("keys this build ignores in the card's file: {ignored:?}");
+
+        let params = load(&path, true);
+        assert_eq!(
+            params.media.source,
+            MediaSource::Test,
+            "the card's own source"
+        );
+        assert_eq!(params.media.quality, MediaParams::default().quality);
+        assert_eq!(params.media.sensor, robotd_params::MediaSensor::Board);
+        assert!(
+            params.media.intrinsics.is_none(),
+            "no [media.intrinsics] on the card"
+        );
+        assert!(
+            params.duck_detector.models().is_empty(),
+            "[duck_detector] stays off, as on the card"
+        );
+
+        // No `[board]` on the card: read as the Zero 3W, whose camera is an IMX219 mounted a
+        // quarter turn off — which is what `main` builds the sensor check and `--rotate` from.
+        let board = params.board.version;
+        assert_eq!(board, robotd_params::board::Board::Zero3);
+        assert_eq!(robotd_params::board::Board::declared(&path), None);
+        assert_eq!(board.camera_mount_degrees(), 90);
+        let expected = crate::sensor::Expected::new(params.media.sensor, board, false);
+        assert_eq!(expected.sensor, robotd_params::CameraSensor::Imx219);
+    }
+
+    /// The owner's layer (`/var/lib/robot/robotd.toml`) over the card's file, the way `Params::load`
+    /// layers them at the default path: what Studio's camera switch writes wins, the rest is the
+    /// card's.
+    #[test]
+    fn a_user_layer_over_the_1104_card_file_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("robotd.toml");
+        std::fs::write(&user, "[media]\nsource = \"camera\"\n").unwrap();
+        let params = Params::load_layered(&card_1104(), &user, true).expect("layers");
+        assert_eq!(params.user_layer_rejected, None);
+        assert_eq!(params.media.source, MediaSource::Camera);
+
+        // And no user layer is the card's file alone.
+        let params =
+            Params::load_layered(&card_1104(), &dir.path().join("absent.toml"), true).unwrap();
+        assert_eq!(params.media.source, MediaSource::Test);
+    }
 }

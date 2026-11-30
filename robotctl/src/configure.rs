@@ -58,7 +58,44 @@ use std::path::Path;
 // The editing model itself lives in `robotd-params`, beside the schema it validates against —
 // see that module's header for why. Re-exported rather than imported privately because the rest
 // of `robotctl` reaches for `configure::Model` and should not have to know it moved.
-pub use robotd_params::edit::{Edit, Model, Row, bind_pad, pad_bindings, render, sections};
+pub use robotd_params::edit::{Edit, Model, Row, pad_bindings, render, sections};
+
+/// A fixed, pure boundary for consumers which captured the file layers themselves.
+/// The byte limit bounds JSON/TOML parsing before any schema work; no path from the request is
+/// ever opened, and this does not construct the editor (which can adopt old settings).
+pub fn validate_stdin() -> Result<(), String> {
+    use std::io::{Read, Write};
+
+    const MAX_BYTES: usize = 1_048_576;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CapturedLayers {
+        base: String,
+        user: Option<String>,
+    }
+
+    let validate = || -> Result<(), String> {
+        let mut input = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut input)
+            .map_err(|e| format!("reading captured config: {e}"))?;
+        if input.len() > MAX_BYTES {
+            return Err(format!("captured config request exceeds {MAX_BYTES} bytes"));
+        }
+        let request: CapturedLayers = serde_json::from_slice(&input)
+            .map_err(|e| format!("invalid captured config request: {e}"))?;
+        robotd_params::Params::from_layered_text(&request.base, request.user.as_deref())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let result = validate();
+    let answer = serde_json::json!({"valid": result.is_ok(), "error": result.err()});
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, &answer).map_err(|e| e.to_string())?;
+    writeln!(out).map_err(|e| e.to_string())
+}
 
 /// What a written key needs before the daemon that reads it is running on it.
 ///
@@ -169,8 +206,8 @@ fn apply_for(key: &str) -> Option<Apply> {
         "laser" => Apply::Live("robotd"),
         // The same, for autonomous soccer's reader and `[soccer]`.
         "soccer" => Apply::Live("robotd"),
-        "bus" | "control" | "update_gate" | "policy" | "safety" | "chorale" | "idle"
-        | "theremin" | "pickup" | "audio" | "emotions" => Apply::Restart("robotd"),
+        "bus" | "trunk_imu" | "control" | "update_gate" | "policy" | "safety" | "chorale"
+        | "idle" | "theremin" | "pickup" | "audio" | "emotions" => Apply::Restart("robotd"),
         _ => return None,
     })
 }
@@ -469,7 +506,8 @@ pub fn run(path: &Path, robot_socket: &Path, updater_config: &Path) -> Result<()
     }
     let mut model = Model::load(path)?;
     let mut dev = crate::dev_daemon::Switch::load(updater_config);
-    let items = with_dev_row(layout_items(&model), dev.as_ref());
+    let mut rows = model.rows();
+    let mut items = with_dev_row(layout_items(&model), dev.as_ref());
     // First key, not the first header.
     let mut cursor = items
         .iter()
@@ -484,7 +522,7 @@ pub fn run(path: &Path, robot_socket: &Path, updater_config: &Path) -> Result<()
 
     let mut terminal = ratatui::init();
     let outcome = loop {
-        let rows = model.rows();
+        refresh_layout(&model, &mut rows, &mut items, &mut cursor, dev.as_ref());
         if let Err(e) = terminal.draw(|frame| {
             draw(
                 frame,
@@ -559,7 +597,9 @@ pub fn run(path: &Path, robot_socket: &Path, updater_config: &Path) -> Result<()
                 }
                 KeyCode::Char('u') | KeyCode::Char('d') => match items[cursor] {
                     Item::Key(index) => {
-                        model.pending.insert(rows[index].entry.key, Edit::Clear);
+                        if let Err(error) = reset_key(&mut model, &rows[index], key.code) {
+                            status = Some(error);
+                        }
                     }
                     Item::DevDaemon => {
                         if let Some(switch) = dev.as_mut() {
@@ -770,6 +810,42 @@ pub fn run(path: &Path, robot_socket: &Path, updater_config: &Path) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Shared by the terminal's two reset keys, including their profile-dependent default.
+fn reset_key(model: &mut Model, row: &Row, key: KeyCode) -> Result<bool, String> {
+    if !matches!(key, KeyCode::Char('u' | 'd')) {
+        return Ok(false);
+    }
+    model.edit(row.entry, &row.default)?;
+    Ok(true)
+}
+
+fn refresh_layout(
+    model: &Model,
+    rows: &mut Vec<Row>,
+    items: &mut Vec<Item>,
+    cursor: &mut usize,
+    dev: Option<&crate::dev_daemon::Switch>,
+) {
+    let selected_dev = matches!(items.get(*cursor), Some(Item::DevDaemon));
+    let selected_key = match items.get(*cursor) {
+        Some(Item::Key(index)) => rows.get(*index).map(|row| row.entry.key),
+        _ => None,
+    };
+    *rows = model.rows();
+    *items = with_dev_row(layout_items(model), dev);
+    *cursor = items
+        .iter()
+        .position(|item| match item {
+            Item::Key(index) => Some(rows[*index].entry.key) == selected_key,
+            Item::DevDaemon => selected_dev,
+            Item::Header(_) => false,
+        })
+        .unwrap_or((*cursor).min(items.len().saturating_sub(1)));
+    if matches!(items[*cursor], Item::Header(_)) {
+        *cursor = step(items, *cursor, 1);
+    }
 }
 
 /// The list: feature switches first under their own header, then every section.
@@ -1484,6 +1560,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn trunk_imu_changes_restart_the_robotd_reader() {
+        for key in [
+            "source",
+            "i2c_device",
+            "i2c_address",
+            "bno08x_fusion",
+            "bno08x_raw_log",
+        ] {
+            assert_eq!(
+                apply_for(&format!("trunk_imu.{key}")),
+                Some(Apply::Restart("robotd"))
+            );
+        }
+        let plan = plan_for_keys(["trunk_imu.source", "head_imu.enabled"].into_iter());
+        assert_eq!(plan.restart, vec!["robotd", "tofd"]);
+    }
+
     /// `allow_community` sits in `[policy]` but belongs to `updaterd`, which reads it before every
     /// fetch. Falling through to the section's arm would offer to reload a walking robot for a key
     /// it never reads.
@@ -1741,5 +1835,85 @@ mod tests {
         assert_eq!(plan.live, vec!["padd"]);
 
         assert_eq!(plan_for_written(&[]), Plan::default());
+    }
+    #[test]
+    fn reset_keys_keep_the_profile_where_the_user_requested_the_reset() {
+        for key in [KeyCode::Char('u'), KeyCode::Char('d')] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("robotd.toml");
+            let original = "[bus]\nprotocol = \"feetech\"\n[pad]\na = \"bow\"\n";
+            std::fs::write(&path, original).unwrap();
+            let mut model = Model::load(&path).unwrap();
+            let a = model
+                .rows()
+                .into_iter()
+                .find(|row| row.entry.key == "pad.a")
+                .unwrap();
+            assert!(reset_key(&mut model, &a, key).unwrap());
+            model.edit(entry("bus.protocol"), "dynamixel").unwrap();
+            assert!(model.save().is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            // Reset after choosing the new profile is a new decision using the displayed default.
+            let a = model
+                .rows()
+                .into_iter()
+                .find(|row| row.entry.key == "pad.a")
+                .unwrap();
+            assert_eq!(a.default, "sit_toggle");
+            assert!(reset_key(&mut model, &a, key).unwrap());
+            model.save().unwrap();
+            assert_eq!(pad_bindings(&path).unwrap().a, "sit_toggle");
+        }
+    }
+
+    #[test]
+    fn reset_keys_still_clear_every_kind_including_unset_defaults() {
+        let mut model = model("");
+        let rows = model.rows();
+        for row in &rows {
+            assert!(reset_key(&mut model, row, KeyCode::Char('u')).unwrap());
+            assert!(matches!(
+                model.pending.get(row.entry.key),
+                Some(Edit::Clear)
+            ));
+        }
+        assert!(rows.iter().any(|row| row.default == "unset"));
+    }
+
+    #[test]
+    fn profile_change_rebuilds_the_display_and_resets_the_selected_entry() {
+        let mut model = model("");
+        let mut rows = model.rows();
+        let mut items = layout_items(&model);
+        let mut cursor = items.iter().position(|item| matches!(item, Item::Key(index) if rows[*index].entry.key == "netpad.timeout_ms")).unwrap();
+        for profile in ["feetech", "dynamixel"] {
+            // The same draft edit made by ENTER on bus.protocol, then the next drawn frame.
+            model.edit(entry("bus.protocol"), profile).unwrap();
+            refresh_layout(&model, &mut rows, &mut items, &mut cursor, None);
+            assert!(
+                items
+                    .iter()
+                    .all(|item| !matches!(item, Item::Key(index) if *index >= rows.len()))
+            );
+            let Item::Key(index) = items[cursor] else {
+                panic!("selection must remain on a key")
+            };
+            let displayed = &rows[index];
+            assert_eq!(displayed.entry.key, "netpad.timeout_ms");
+            assert!(reset_key(&mut model, displayed, KeyCode::Char('u')).unwrap());
+            assert!(matches!(
+                model.pending.get(displayed.entry.key),
+                Some(Edit::Clear)
+            ));
+            assert!(items.iter().any(|item| matches!(item, Item::Key(index) if rows[*index].entry.key == if profile == "feetech" { "pad.dpad_down" } else { "pad.b" })));
+        }
+        // If the selected control disappears, selection still lands on a real displayed key.
+        cursor = items
+            .iter()
+            .position(|item| matches!(item, Item::Key(index) if rows[*index].entry.key == "pad.b"))
+            .unwrap();
+        model.edit(entry("bus.protocol"), "feetech").unwrap();
+        refresh_layout(&model, &mut rows, &mut items, &mut cursor, None);
+        assert!(matches!(items[cursor], Item::Key(_)));
     }
 }

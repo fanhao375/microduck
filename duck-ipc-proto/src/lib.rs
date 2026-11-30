@@ -1,3 +1,4 @@
+// Modified 2026-10 by fanhao375 (microduck-replica): BNO08x gyro-integrated attitude; see IMU-MODULE.md at the repository root.
 //! IPC contracts between the robot's services and their clients.
 //!
 //! Two namespaces over one wire format:
@@ -614,7 +615,13 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`method::NFC_READ`]: `nfcd` reads the next tag touched and says what is on it, on the same
 /// socket as [`method::NFC_WRITE`]. A v60 `nfcd` answers it METHOD_NOT_FOUND, by name; nothing
 /// else on the wire changed.
-pub const API_VERSION: u32 = 61;
+///
+/// # Replica API62 on the official 0.21.1 base
+///
+/// The replica adds Feetech startup diagnostics, raw subscriptions, IMU fusion
+/// and roller-action readback. This contract is distinct from the upstream
+/// phase-skill proposal that also uses the number 62.
+pub const API_VERSION: u32 = 62;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -1132,6 +1139,7 @@ pub mod method {
 
     /// Turn the connection into a stream of [`ROBOT_STATE`] notifications.
     pub const ROBOT_SUBSCRIBE: &str = "robot.subscribe";
+    pub const ROBOT_RAW_SUBSCRIBE: &str = "robot.rawSubscribe";
     /// Server → client. Never carries an `id`.
     ///
     /// One stream for every consumer — `robotctl monitor`, a digital-twin viewer, later the
@@ -1472,6 +1480,8 @@ pub enum Call {
     /// Turn sharing on or off; see [`method::TELEMETRY_SET`].
     TelemetrySet(TelemetrySetParams),
     RobotSubscribe(SubscribeParams),
+    /// Dedicated binary telemetry connection; no input is accepted after acknowledgement.
+    RobotRawSubscribe(RawSubscribeParams),
     // ── net.* ────────────────────────────────────────────────────────────────
     NetStatus,
     NetScan,
@@ -1651,6 +1661,7 @@ impl Call {
             Call::TelemetryStatus => method::TELEMETRY_STATUS,
             Call::TelemetrySet(_) => method::TELEMETRY_SET,
             Call::RobotSubscribe(_) => method::ROBOT_SUBSCRIBE,
+            Call::RobotRawSubscribe(_) => method::ROBOT_RAW_SUBSCRIBE,
             Call::NetStatus => method::NET_STATUS,
             Call::NetScan => method::NET_SCAN,
             Call::NetConnect(_) => method::NET_CONNECT,
@@ -1857,7 +1868,7 @@ impl Call {
             | Call::RobotLoadPolicy(_)
             | Call::RobotReloadPolicies
             | Call::RobotShutdown => (Robot, Prompt),
-            Call::RobotSubscribe(_) => (Robot, Stream),
+            Call::RobotSubscribe(_) | Call::RobotRawSubscribe(_) => (Robot, Stream),
             // `btd` asking what to put on the air. The answering connection carries the beacon
             // stream down and `chorale.heard` notifications up.
             Call::ChoraleSubscribe => (Robot, Stream),
@@ -1996,6 +2007,7 @@ impl Call {
             Call::ChoraleBeaconSet(p) => encode(p),
             Call::ChoraleHeard(p) => encode(p),
             Call::RobotSubscribe(p) => encode(p),
+            Call::RobotRawSubscribe(p) => encode(p),
             Call::NetConnect(p) => encode(p),
             Call::NetForget(p) => encode(p),
             Call::SystemLogs(p) => encode(p),
@@ -2143,6 +2155,10 @@ impl Call {
             method::TELEMETRY_STATUS => Call::TelemetryStatus,
             method::TELEMETRY_SET => Call::TelemetrySet(decode(params)?),
             method::ROBOT_SUBSCRIBE => Call::RobotSubscribe(decode(params)?),
+            method::ROBOT_RAW_SUBSCRIBE => Call::RobotRawSubscribe(
+                serde_json::from_value(params.cloned().unwrap_or_else(|| serde_json::json!({})))
+                    .map_err(|e| Error::new(code::INVALID_PARAMS, e.to_string()))?,
+            ),
             method::NET_STATUS => Call::NetStatus,
             method::NET_SCAN => Call::NetScan,
             method::NET_CONNECT => Call::NetConnect(decode(params)?),
@@ -2348,6 +2364,7 @@ pub mod test_support {
                 path: Some("/var/lib/robot/policies/bouncy.onnx".into()),
             }),
             Call::RobotSubscribe(SubscribeParams { hz: Some(10) }),
+            Call::RobotRawSubscribe(RawSubscribeParams {}),
             Call::NetStatus,
             Call::NetScan,
             Call::NetConnect(NetConnectParams {
@@ -3414,6 +3431,8 @@ pub struct ModeResult {
     /// quiet until its pad is touched. Absent while off. (v60)
     #[serde(default, skip_serializing_if = "not")]
     pub autonomous: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roller_action: Option<String>,
 }
 
 /// Which slot to change, and to what, for [`Call::RobotLoadPolicy`].
@@ -3939,6 +3958,11 @@ pub struct SubscribeParams {
     /// Absent means every tick.
     pub hz: Option<u32>,
 }
+
+/// Dedicated R17 raw connection: native control cadence, no input/mutation on this stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawSubscribeParams {}
 
 /// Answer to [`Call::RobotSubscribe`].
 ///
@@ -5096,6 +5120,54 @@ pub struct ImuState {
     /// Orientation trunk → world, scalar-first `[w, x, y, z]`. The world is the IMU's own
     /// gravity-aligned frame with an arbitrary yaw at boot — the same frame `odom` lives in.
     pub quat: [f64; 4],
+    /// What a BNO08x module's gyro check made of this tick's orientation. Absent for any other
+    /// trunk IMU, and from a daemon predating API 45. Older clients may ignore this field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fusion: Option<ImuFusionState>,
+}
+
+/// [`ImuState::fusion`]: the robot runs a gyro-integrated attitude beside the chip's own and
+/// publishes one of them as `quat` (`[trunk_imu] bno08x_fusion`); this is the other, and the
+/// verdict on this tick's chip report. Exactly one of `fused` and `chip` is present.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImuFusionState {
+    pub verdict: ImuFusionVerdict,
+    /// Tilt between the chip's orientation and the fused one before this report's
+    /// correction, degrees.
+    pub theta_deg: f64,
+    /// The fused attitude, trunk → world, when `quat` is the chip's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fused: Option<[f64; 4]>,
+    /// The chip's own orientation, trunk → world, when `quat` is the fused one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chip: Option<[f64; 4]>,
+}
+
+/// What the gyro check made of one chip orientation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImuFusionVerdict {
+    /// The first second after the chip's reports (re)started: the chip as it is.
+    #[default]
+    Follow,
+    /// Within the gate, taken slowly.
+    Accepted,
+    /// Outside it; the gyro carried the attitude.
+    Rejected,
+    /// Refused for long; the tilt pulled towards the chip at a capped rate.
+    Slew,
+    /// Refused for long with chip and trunk still: the chip's tilt taken whole.
+    RealignLong,
+    /// After a hole in the gyro stream: the chip taken whole.
+    RealignGap,
+    /// The fused result was not a rotation; the chip taken instead.
+    Fallback,
+    /// The check is off after an internal fault; `quat` is the chip's.
+    Disabled,
+    /// A verdict from a later release.
+    #[serde(other)]
+    Unrecognised,
 }
 
 /// A pose in the trunk frame: position in metres, orientation scalar-first `[w, x, y, z]`.
@@ -7128,6 +7200,7 @@ mod tests {
                         call,
                         Call::Subscribe
                             | Call::RobotSubscribe(_)
+                            | Call::RobotRawSubscribe(_)
                             | Call::PadInput
                             | Call::TofStream
                             | Call::HeadImuStream
@@ -7173,7 +7246,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            85,
+            86,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -7296,6 +7369,46 @@ mod tests {
             params: Some(serde_json::json!({ "wrong": "shape" })),
         };
         assert_eq!(malformed.as_call().unwrap_err().code, code::INVALID_PARAMS);
+    }
+
+    /// The IMU's fusion view is optional both ways: absent, the frame's bytes are what they
+    /// were; present, it round-trips; a verdict from a later release is read, not refused.
+    #[test]
+    fn the_imu_fusion_view_is_optional_and_tolerant() {
+        let plain = ImuState {
+            gyro: [0.1, 0.0, -0.2],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            fusion: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"gyro":[0.1,0.0,-0.2],"quat":[1.0,0.0,0.0,0.0]}"#
+        );
+        let fused = ImuState {
+            fusion: Some(ImuFusionState {
+                verdict: ImuFusionVerdict::RealignLong,
+                theta_deg: 7.25,
+                fused: Some([0.5, 0.5, 0.5, 0.5]),
+                chip: None,
+            }),
+            ..plain
+        };
+        let text = serde_json::to_string(&fused).unwrap();
+        assert!(
+            text.ends_with(
+                r#""fusion":{"verdict":"realign_long","theta_deg":7.25,"fused":[0.5,0.5,0.5,0.5]}}"#
+            ),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<ImuState>(&text).unwrap(), fused);
+        let later: ImuState = serde_json::from_str(
+            r#"{"gyro":[0,0,0],"quat":[1,0,0,0],"fusion":{"verdict":"from_a_later_release"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            later.fusion.unwrap().verdict,
+            ImuFusionVerdict::Unrecognised
+        );
     }
 
     /// A `params` member this release does not know is refused, and named, for every method that
@@ -7794,6 +7907,7 @@ mod tests {
     fn soccer_is_absent_until_switched_on() {
         let off = serde_json::to_string(&ModeResult {
             mode: "walk".into(),
+            roller_action: None,
             soccer: None,
             autonomous: false,
         })

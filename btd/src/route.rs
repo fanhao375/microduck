@@ -520,7 +520,7 @@ fn permits(call: &proto::Call) -> bool {
         // BLE that is a firehose into a 20-byte pipe, and a client would get a decimated,
         // unpredictably-lagged view it could not reason about. `robot.health` is the question an
         // app actually has.
-        RobotSubscribe(_) => false,
+        RobotSubscribe(_) | RobotRawSubscribe(_) => false,
 
         // The same objection as `robot.subscribe`, only more so: this is every evdev event the pad
         // sends, over a hundred reports a second, and it exists to *measure the cadence of its own

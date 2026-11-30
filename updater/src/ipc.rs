@@ -900,7 +900,7 @@ impl Server {
             | Call::RobotVetbookTally(_)
             | Call::RobotLoadPolicy(_)
             | Call::RobotReloadPolicies
-            | Call::RobotSubscribe(_) => Response::err(
+            | Call::RobotSubscribe(_) | Call::RobotRawSubscribe(_) => Response::err(
                 Some(id),
                 proto::Error::new(
                     proto::code::METHOD_NOT_FOUND,

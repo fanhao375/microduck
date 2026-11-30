@@ -28,7 +28,9 @@ pub mod registry;
 pub mod serial;
 
 pub mod pad_axes;
+pub mod pad_bindings;
 pub use pad_axes::{PadAxesParams, PadBodyParams, PadHeadParams, PadRollerParams};
+pub use pad_bindings::{PadBindings, PadProfile};
 
 use std::path::{Path, PathBuf};
 
@@ -192,6 +194,7 @@ pub struct Params {
     /// Which electronic board this robot is built on. [`board`] says who reads it.
     pub board: board::BoardParams,
     pub bus: Bus,
+    pub trunk_imu: TrunkImuParams,
     pub control: Control,
     pub update_gate: UpdateGate,
     pub policy: PolicyParams,
@@ -324,6 +327,10 @@ impl PadDriveParams {
 /// `enabled` is the switch between the two pad daemons, not a feature flag on one: both units ask
 /// it in `ExecCondition=`, so exactly one of `padd` and `netpadd` runs, and an update's restart of
 /// every shipped unit reaches the same answer as a boot does.
+///
+/// The preserved Feetech input profile runs its own UDP receiver in `padd-feetech`. It does not
+/// use `max_hz` or `stale_ms`; its timeout defaults and validation resolve through the input
+/// profile in [`Params::from_text`], without changing this official serde schema/default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct NetpadParams {
@@ -452,12 +459,12 @@ pub struct PadParams {
 impl Default for PadParams {
     fn default() -> Self {
         Self {
-            a: "sit_toggle".to_owned(),
-            b: "ground_pick".to_owned(),
-            x: String::new(),
-            y: "excited".to_owned(),
-            lb: "yes".to_owned(),
-            rb: "no".to_owned(),
+            a: Self::default_skill("a").unwrap().to_owned(),
+            b: Self::default_skill("b").unwrap().to_owned(),
+            x: Self::default_skill("x").unwrap().to_owned(),
+            y: Self::default_skill("y").unwrap().to_owned(),
+            lb: Self::default_skill("lb").unwrap().to_owned(),
+            rb: Self::default_skill("rb").unwrap().to_owned(),
         }
     }
 }
@@ -465,6 +472,18 @@ impl Default for PadParams {
 impl PadParams {
     /// The bindable buttons, in the order a listing should print them.
     pub const BUTTONS: [&'static str; 6] = ["a", "b", "x", "y", "lb", "rb"];
+
+    fn default_skill(button: &str) -> Option<&'static str> {
+        Some(match button {
+            "a" => "sit_toggle",
+            "b" => "ground_pick",
+            "x" => "",
+            "y" => "excited",
+            "lb" => "yes",
+            "rb" => "no",
+            _ => return None,
+        })
+    }
 
     /// What a button runs, or `None` for a name this build has no button for.
     pub fn skill(&self, button: &str) -> Option<&str> {
@@ -1964,6 +1983,8 @@ impl Mode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PolicyParams {
+    /// Refuse stock fallback when deploying only user-trained policies.
+    pub custom_only: bool,
     /// Whether to load a policy at all.
     ///
     /// False means slice 1's behaviour: run the loop, hold the pose, stay healthy. That is a
@@ -2629,23 +2650,27 @@ impl ResolvedPolicy {
 }
 
 impl PolicyParams {
-    /// Whether `robotd.toml` at `path` allows community policies, read on its own.
+    /// Whether the effective `robotd.toml` allows community policies.
     ///
     /// For `updaterd`, before every fetch, the way it reads the board
-    /// ([`board::Board::declared`]): so `robotctl configure` applies without a restart, and a file
-    /// that is invalid somewhere else still answers. Missing, unreadable or not a bool is `false`
-    /// — the default, and the answer that downloads nothing.
+    /// ([`board::Board::declared`]): so `robotctl configure` applies without a restart.
+    /// Custom files are standalone. Every accepted config must pass the same whole-config
+    /// validation as it does in `robotd`; an invalid file cannot grant permission.
+    /// Missing, unreadable or not a bool is `false` — the answer that downloads nothing.
     pub fn community_allowed(path: &Path) -> bool {
-        let Some(text) = std::fs::read_to_string(path).ok() else {
-            return false;
-        };
-        let Ok(table) = toml::from_str::<toml::Table>(&text) else {
-            return false;
-        };
-        table
-            .get("policy")
-            .and_then(|policy| policy.get("allow_community"))
-            .and_then(toml::Value::as_bool)
+        Self::community_allowed_in_layers(path, user_layer_for(path).as_deref())
+    }
+
+    fn community_allowed_in_layers(path: &Path, user: Option<&Path>) -> bool {
+        if let Some(user) = user {
+            return Params::load_layered(path, user, false)
+                // Startup can fall back to the image settings; download consent cannot:
+                // a rejected owner layer may contain an explicit opt-out.
+                .map(|params| params.user_layer_rejected.is_none() && params.policy.allow_community)
+                .unwrap_or(false);
+        }
+        Params::load_one(path, false)
+            .map(|params| params.policy.allow_community)
             .unwrap_or(false)
     }
 
@@ -2933,6 +2958,7 @@ pub struct SafetyParams {
 impl Default for PolicyParams {
     fn default() -> Self {
         Self {
+            custom_only: false,
             enabled: true,
             mode: Mode::Walk,
             walk: None,
@@ -2989,9 +3015,26 @@ impl Default for SafetyParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BusProtocol {
+    /// Backwards-compatible for existing XL330 installations. New HD1910 configs
+    /// explicitly choose Feetech; never auto-detect or fall back on a live bus.
+    #[default]
+    Dynamixel,
+    Feetech,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Bus {
+    pub protocol: BusProtocol,
+    /// IMU at ID 200 may speak a different protocol from the servos. Detection
+    /// is read-only at startup; an explicit override never falls back.
+    pub imu_protocol: ImuBusProtocol,
+    /// Data units/layout are an installation choice, never inferred from a compatible ID.
+    pub imu_profile: ImuBusProfile,
+    pub feetech_calibration: Option<PathBuf>,
     /// Serial port the servos and the IMU board share. The Radxa Zero 3W wires them to
     /// `/dev/ttyS2`.
     pub port: String,
@@ -3057,6 +3100,40 @@ impl Bus {
             ));
         }
         None
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImuBusProtocol {
+    #[default]
+    Auto,
+    Feetech,
+    Dxl2,
+}
+impl ImuBusProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Feetech => "feetech",
+            Self::Dxl2 => "dxl2",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImuBusProfile {
+    #[default]
+    Legacy,
+    Qinmo,
+}
+impl ImuBusProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Qinmo => "qinmo",
+        }
     }
 }
 
@@ -3153,6 +3230,10 @@ pub const BOOT_DEADLINE_MAX_S: u32 = 300;
 impl Default for Bus {
     fn default() -> Self {
         Self {
+            protocol: BusProtocol::Dynamixel,
+            imu_protocol: ImuBusProtocol::Auto,
+            imu_profile: ImuBusProfile::Legacy,
+            feetech_calibration: None,
             port: "/dev/ttyS2".into(),
             fast_sync_read: true,
             impact_guard: false,
@@ -3163,6 +3244,155 @@ impl Default for Bus {
             impact_guard_v_fast: 7,
             impact_guard_pwm_fast: 40,
         }
+    }
+}
+
+/// Where the trunk IMU is wired. Chosen, never probed: a robot whose bus board stopped
+/// answering must fail as a bus fault, not quietly start trusting whatever else is on I²C.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrunkImuSource {
+    /// The FT6 / `imu_to_dxl` board, ID 200 on the servo bus, read in the servos' own Sync
+    /// Read. What the kit ships, and what every robot ran before this setting existed.
+    #[default]
+    Bus,
+    /// A BNO085/BNO086 module on the board's I²C, read by a thread of its own.
+    Bno08x,
+    /// An LSM6DSV16X breakout — the bus board's own chip — on the board's I²C, likewise.
+    Lsm6dsv16x,
+}
+
+impl TrunkImuSource {
+    pub const ALL: [Self; 3] = [Self::Bus, Self::Bno08x, Self::Lsm6dsv16x];
+
+    /// What the file says for it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bus => "bus",
+            Self::Bno08x => "bno08x",
+            Self::Lsm6dsv16x => "lsm6dsv16x",
+        }
+    }
+
+    /// The 7-bit addresses the chip can be strapped to. Empty for the bus, which has none.
+    pub fn i2c_addresses(self) -> &'static [u8] {
+        match self {
+            Self::Bus => &[],
+            // SA0 low / high.
+            Self::Bno08x => &[0x4A, 0x4B],
+            Self::Lsm6dsv16x => &[0x6A, 0x6B],
+        }
+    }
+}
+
+/// What a BNO08x trunk IMU's samples carry. The host's gyro fusion
+/// (`duck_control::gyro_fusion`) runs in both; this picks which orientation is published.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Bno08xFusion {
+    /// The chip's own game rotation vector, as every BNO08x robot published before the fusion
+    /// existed. The fused attitude is reported beside it, not used.
+    #[default]
+    Chip,
+    /// The host's gyro-integrated attitude: the chip's tilt taken slowly while it agrees with
+    /// the gyro, refused while it jumps.
+    Gyro,
+}
+
+impl Bno08xFusion {
+    pub const ALL: [Self; 2] = [Self::Chip, Self::Gyro];
+
+    /// What the file says for it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chip => "chip",
+            Self::Gyro => "gyro",
+        }
+    }
+}
+
+/// `[trunk_imu]`: which sensor the policy's gyro and gravity come from.
+///
+/// A section of its own rather than more `[bus]` keys, because the other sources are precisely
+/// the ones that are *not* on the bus. Only the Feetech backend can read a module source;
+/// [`Params::load`] refuses the pairing it cannot run rather than letting the daemon find out
+/// at the first tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TrunkImuParams {
+    pub source: TrunkImuSource,
+    /// The i2c-dev node a module source is read through. `/dev/i2c-4` is the Zero 3W header's
+    /// I²C once the `i2c4` overlay is enabled.
+    pub i2c_device: String,
+    /// 7-bit address of a module source, one of [`TrunkImuSource::i2c_addresses`]. One key
+    /// for every chip, so the default (a BNO08x's 0x4B) is not an LSM6DSV16X's: that source
+    /// has to set its own, which validation insists on.
+    pub i2c_address: u8,
+    /// Which orientation a BNO08x source publishes. Inert for every other source.
+    pub bno08x_fusion: Bno08xFusion,
+    /// A file every BNO08x report is appended to as CSV, for settling the gyro fusion's numbers
+    /// on a robot: an absolute path, or `"off"` (or empty) for no log. Inert for every other
+    /// source.
+    pub bno08x_raw_log: String,
+}
+
+impl Default for TrunkImuParams {
+    fn default() -> Self {
+        Self {
+            source: TrunkImuSource::Bus,
+            i2c_device: "/dev/i2c-4".into(),
+            i2c_address: 0x4B,
+            bno08x_fusion: Bno08xFusion::Chip,
+            bno08x_raw_log: "off".into(),
+        }
+    }
+}
+
+impl TrunkImuParams {
+    /// Where a BNO08x's raw reports go: `bno08x_raw_log` when it is an absolute path.
+    pub fn bno08x_raw_log_path(&self) -> Option<&str> {
+        self.bno08x_raw_log
+            .starts_with('/')
+            .then_some(self.bno08x_raw_log.as_str())
+    }
+
+    /// Why this section cannot run with this bus, if it cannot. `None` for a bus source
+    /// whatever the I²C keys say: they are inert there, and an inert key does not stop a robot.
+    fn problem(&self, protocol: BusProtocol) -> Option<String> {
+        if self.source == TrunkImuSource::Bus {
+            return None;
+        }
+        if protocol != BusProtocol::Feetech {
+            return Some(
+                "a module source needs bus.protocol = \"feetech\"; the Dynamixel backend reads \
+                 its IMU from the bus only"
+                    .to_owned(),
+            );
+        }
+        if self.i2c_device.trim().is_empty() {
+            return Some("i2c_device is empty".to_owned());
+        }
+        if self.source == TrunkImuSource::Bno08x
+            && self.bno08x_raw_log_path().is_none()
+            && !matches!(self.bno08x_raw_log.as_str(), "" | "off")
+        {
+            return Some(format!(
+                "bno08x_raw_log = \"{}\" is not an absolute path; robotd's working directory is \
+                 no place for a log",
+                self.bno08x_raw_log
+            ));
+        }
+        let addresses = self.source.i2c_addresses();
+        if !addresses.contains(&self.i2c_address) {
+            let allowed: Vec<String> = addresses.iter().map(|a| format!("{a:#04X}")).collect();
+            return Some(format!(
+                "source = \"{}\" answers at {}, not i2c_address = {:#04X}",
+                self.source.label(),
+                allowed.join(" or "),
+                self.i2c_address
+            ));
+        }
+        None
     }
 }
 
@@ -3249,6 +3479,8 @@ pub enum ParamsError {
         min: u32,
         max: u32,
     },
+    #[error("{path}: trunk_imu: {reason}")]
+    TrunkImu { path: String, reason: String },
     #[error("{path}: {reason}")]
     Netpad { path: String, reason: String },
     #[error(
@@ -3314,6 +3546,18 @@ pub enum ParamsError {
 pub const BITRATE_MIN: u32 = 100_000;
 pub const BITRATE_MAX: u32 = 20_000_000;
 
+// Presence only: toml::Value stores signed integers, whereas valid schema fields may be u64.
+// IgnoredAny consumes the raw value without narrowing it or duplicating its schema validation.
+#[derive(Deserialize)]
+struct StartupKeys {
+    netpad: Option<NetpadKeys>,
+}
+
+#[derive(Deserialize)]
+struct NetpadKeys {
+    timeout_ms: Option<serde::de::IgnoredAny>,
+}
+
 impl Params {
     /// Load from `path`. A missing file at the *default* location is not an error — an
     /// unprovisioned board should still come up on defaults rather than refuse to start,
@@ -3368,12 +3612,35 @@ impl Params {
         let Some(user_text) = read(user)? else {
             return Ok(None);
         };
+        let base_text = read(base)?.unwrap_or_default();
+        Self::parse_overlay(base, &base_text, user, &user_text).map(Some)
+    }
+
+    /// Validate already captured layers without reading paths, adopting edits or writing state.
+    /// Unlike startup's fallback, an invalid owner layer is an error for a consumer deciding
+    /// whether it can trust that layer. Both paths share the same parser, merger and range gate.
+    pub fn from_layered_text(base: &str, user: Option<&str>) -> Result<Self, ParamsError> {
+        let base_path = Path::new("<base>");
+        match user {
+            Some(user) => Self::parse_overlay(base_path, base, Path::new("<user>"), user),
+            None => Self::from_text(base_path, base),
+        }
+    }
+
+    fn parse_overlay(
+        base: &Path,
+        base_text: &str,
+        user: &Path,
+        user_text: &str,
+    ) -> Result<Self, ParamsError> {
+        // Every caller, including writers validating a staged overlay, must reject an invalid
+        // image base independently: a user layer cannot repair a base startup refuses to load.
+        Self::from_text(base, base_text)?;
         // The user layer on its own first, so a syntax error or a wrong type is reported against
         // the file somebody edited, with its own line and column — not against a merged document
         // nobody has ever seen. Not validated alone: a partial file is not a robot, and the
         // cross-key checks need the base's values.
-        Self::parse_file(&user_text, user, false)?;
-        let base_text = read(base)?.unwrap_or_default();
+        Self::parse_file(user_text, user, false)?;
         let table = |text: &str, path: &Path| {
             text.parse::<toml::Table>()
                 .map_err(|source| ParamsError::Parse {
@@ -3381,12 +3648,12 @@ impl Params {
                     source,
                 })
         };
-        let merged = merge_layers(table(&base_text, base)?, table(&user_text, user)?).to_string();
+        let merged = merge_layers(table(base_text, base)?, table(user_text, user)?).to_string();
         // Errors from here on are named after the user layer: the base passed alone, so whatever
         // fails now is something the user layer brought.
         let params = Self::parse_file(&merged, user, true)?;
         params.validate(user)?;
-        Ok(Some(params))
+        Ok(params)
     }
 
     /// One file, as `load` read it before there were layers.
@@ -3405,6 +3672,13 @@ impl Params {
             }
         };
         let params = Self::parse_file(&text, path, true)?;
+        params.validate(path)?;
+        Ok(params)
+    }
+
+    /// The same compatibility and validation gate for readers with text already in hand.
+    pub fn from_text(path: &Path, text: &str) -> Result<Self, ParamsError> {
+        let params = Self::parse_file(text, path, true)?;
         params.validate(path)?;
         Ok(params)
     }
@@ -3438,7 +3712,7 @@ impl Params {
         // Strict first. A file this build fully understands parses exactly as it always has —
         // one pass, serde's own spans, no second guess — and that is the overwhelmingly common
         // case. The lenient path below only ever runs on a file that has already failed.
-        match toml::from_str::<Params>(text) {
+        let (mut params, ignored) = match toml::from_str::<Params>(text) {
             Ok(params) => Ok((params, Vec::new())),
             // Not an unknown-key problem: a syntax error, or a value of the wrong type. The
             // strict error is what gets reported, because it is the one carrying a line and a
@@ -3455,12 +3729,30 @@ impl Params {
                 // delete a section that was never the problem.
                 Ok((reparsed?, ignored))
             }
+        }?;
+        if params.bus.protocol == BusProtocol::Feetech {
+            let keys: StartupKeys = toml::from_str(text)?;
+            if keys.netpad.and_then(|netpad| netpad.timeout_ms).is_none() {
+                // A defaulted official value cannot tell us whether this legacy key was set.
+                // Only absent raw keys inherit the FT default; explicit values reach validation.
+                params.netpad.timeout_ms = PadProfile::Feetech.default_netpad_timeout_ms();
+            }
         }
+        Ok((params, ignored))
     }
 
     /// Reject values that would produce a loop that cannot work, at startup rather than as
     /// a division by zero three seconds later.
     fn validate(&self, path: &Path) -> Result<(), ParamsError> {
+        if self.bus.imu_profile == ImuBusProfile::Qinmo
+            && (self.bus.protocol != BusProtocol::Feetech
+                || self.bus.imu_protocol == ImuBusProtocol::Dxl2)
+        {
+            return Err(ParamsError::TrunkImu {
+                path: path.display().to_string(),
+                reason: "bus.imu_profile=qinmo requires native Feetech servos and imu_protocol=auto or feetech".into(),
+            });
+        }
         if self.control.hz == 0 || self.control.hz > 1000 {
             return Err(ParamsError::Rate {
                 path: path.display().to_string(),
@@ -3491,6 +3783,14 @@ impl Params {
                 got: bitrate,
                 min: BITRATE_MIN,
                 max: BITRATE_MAX,
+            });
+        }
+        // Here rather than as serde constraints because the rule spans two sections, and
+        // because this is the gate `robotctl configure` saves through.
+        if let Some(reason) = self.trunk_imu.problem(self.bus.protocol) {
+            return Err(ParamsError::TrunkImu {
+                path: path.display().to_string(),
+                reason,
             });
         }
         // Signed bounds, so a positive `_min` is somebody who wrote a magnitude: full stick
@@ -3547,7 +3847,20 @@ impl Params {
         // never fail to load over a section it does not read.
         if self.netpad.enabled {
             let n = &self.netpad;
-            let reason = if n.stale_ms == 0 || n.stale_ms >= self.safety.deadman_ms {
+            let reason = if self.bus.protocol == BusProtocol::Feetech {
+                if n.timeout_ms == 0 || n.timeout_ms >= self.safety.deadman_ms {
+                    Some(format!(
+                        "netpad.timeout_ms ({}) must be above 0 and below safety.deadman_ms ({}) for padd-feetech",
+                        n.timeout_ms, self.safety.deadman_ms
+                    ))
+                } else if n.port == 0 {
+                    Some(
+                        "netpad.port must not be 0 — a client has to know where to send".to_owned(),
+                    )
+                } else {
+                    None
+                }
+            } else if n.stale_ms == 0 || n.stale_ms >= self.safety.deadman_ms {
                 Some(format!(
                     "netpad.stale_ms ({}) must be above 0 and below safety.deadman_ms ({}) — \
                      past the deadman it would keep a stalled client's last stick going",
@@ -3699,8 +4012,33 @@ fn prune_fields(prefix: &str, fields: &mut toml::Table, ignored: &mut Vec<String
 fn without_unknown_keys(text: &str) -> Option<(Result<Params, toml::de::Error>, Vec<String>)> {
     let mut table: toml::Table = text.parse().ok()?;
     let mut ignored: Vec<String> = Vec::new();
+    // This key belongs only to the preserved FT layout, not the official six-key serde schema.
+    // Check its type before removing it from the projection used by Params.
+    let down = (table
+        .get("bus")
+        .and_then(|bus| bus.get("protocol"))
+        .and_then(toml::Value::as_str)
+        == Some("feetech"))
+    .then(|| table.get_mut("pad")?.as_table_mut()?.remove("dpad_down"))
+    .flatten();
+    let had_down = down.is_some();
+    if let Some(value) = down
+        && let Err(error) = value.try_into::<String>()
+    {
+        return Some((Err(error), ignored));
+    }
 
     table.retain(|section, value| {
+        // Keep the actual key for serde (including alias/canonical duplicate detection), but
+        // resolve its schema through the same rename list the editor uses.
+        let canonical = registry::RENAMED_SECTIONS
+            .iter()
+            .find_map(|(old, new)| (*old == section).then_some(*new))
+            .unwrap_or(section);
+        if registry::has_section(canonical) && !value.is_table() {
+            // A recognized section with the wrong type is invalid, not an inert extension.
+            return true;
+        }
         let Some(fields) = value.as_table_mut() else {
             // A bare value at the top level — `hz = 50` written outside any section, which is
             // the shape a hand-edit takes when someone forgets the header. No registry key can
@@ -3708,17 +4046,17 @@ fn without_unknown_keys(text: &str) -> Option<(Result<Params, toml::de::Error>, 
             ignored.push(section.to_string());
             return false;
         };
-        if !registry::has_section(section) {
+        if !registry::has_section(canonical) {
             // Reported as the section rather than as each of its keys: `[chorale]` is one
             // decision someone made, not four mistakes.
             ignored.push(format!("[{section}]"));
             return false;
         }
-        prune_fields(section, fields, &mut ignored);
+        prune_fields(canonical, fields, &mut ignored);
         true
     });
 
-    if ignored.is_empty() {
+    if ignored.is_empty() && !had_down {
         // Nothing here was an unknown key, so the strict parse failed for a reason this cannot
         // help with. `None` says exactly that, and keeps the caller's two cases apart.
         return None;
@@ -5579,10 +5917,10 @@ mod tests {
         }
     }
 
-    /// `updaterd` asks this before every fetch, so it must answer from a file `robotd` would
-    /// reject, and must fall to "no" — the answer that downloads nothing — on anything else.
+    /// Unknown extensions remain harmless, but a missing, mistyped or invalid config must
+    /// default to "no" — the answer that downloads nothing.
     #[test]
-    fn community_allowed_reads_one_key_and_defaults_to_no() {
+    fn community_allowed_requires_valid_config_and_defaults_to_no() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("robotd.toml");
 
@@ -5629,5 +5967,102 @@ mod tests {
             !Params::default().update_gate.auto_rollback,
             "off unless asked for"
         );
+    }
+
+    #[test]
+    fn community_permission_uses_the_validated_effective_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, user) = layers(dir.path(), "[policy]\nallow_community = false\n", None);
+        let read = |text: &str| {
+            std::fs::write(&user, text).unwrap();
+            PolicyParams::community_allowed_in_layers(&base, Some(&user))
+        };
+        assert!(read("[policy]\nallow_community = true\n[future]\nx = 2\n"));
+        assert!(!read("[policy]\nallow_community = false\n"));
+        assert!(
+            !read("[policy]\nallow_community = true\n[control]\nhz = 0\n"),
+            "a layer the daemon rejects cannot grant permission"
+        );
+        assert!(!read("[policy]\nallow_community = \"yes\"\n"));
+        assert!(!read("[policy\nallow_community = true\n"));
+        assert!(
+            !PolicyParams::community_allowed(&base),
+            "custom paths stay standalone"
+        );
+        std::fs::write(&base, "[policy]\nallow_community = true\n").unwrap();
+        assert!(
+            !read("[policy]\nallow_community = false\n"),
+            "a valid owner opt-out overrides the image's opt-in"
+        );
+    }
+
+    #[test]
+    fn a_semantically_invalid_owner_opt_out_never_reenables_downloads_from_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, user) = layers(
+            dir.path(),
+            "[policy]\nallow_community = true\n",
+            Some("[policy]\nallow_community = false\n[control]\nhz = 0\n"),
+        );
+        let startup = Params::load_layered(&base, &user, true).unwrap();
+        assert!(startup.user_layer_rejected.is_some());
+        assert!(
+            startup.policy.allow_community,
+            "startup still uses the base fallback"
+        );
+        assert!(
+            !PolicyParams::community_allowed_in_layers(&base, Some(&user)),
+            "a rejected owner layer cannot grant download consent through fallback"
+        );
+    }
+
+    #[test]
+    fn a_malformed_owner_opt_out_never_reenables_downloads_from_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, user) = layers(
+            dir.path(),
+            "[policy]\nallow_community = true\n",
+            Some("[policy]\nallow_community = false\n[control\n"),
+        );
+        let startup = Params::load_layered(&base, &user, true).unwrap();
+        assert!(startup.user_layer_rejected.is_some());
+        assert!(
+            startup.policy.allow_community,
+            "startup still uses the base fallback"
+        );
+        assert!(
+            !PolicyParams::community_allowed_in_layers(&base, Some(&user)),
+            "a rejected owner layer cannot grant download consent through fallback"
+        );
+    }
+}
+
+#[cfg(test)]
+mod qinmo_profile_tests {
+    use super::*;
+    #[test]
+    fn imu_profile_defaults_to_legacy_and_accepts_only_explicit_qinmo_on_feetech() {
+        let defaults = toml::Value::try_from(Bus::default()).unwrap();
+        assert_eq!(
+            defaults.get("imu_profile").and_then(|v| v.as_str()),
+            Some("legacy")
+        );
+        for profile in ["legacy", "qinmo"] {
+            for protocol in ["auto", "feetech"] {
+                let text = format!(
+                    "[bus]\nprotocol='feetech'\nimu_protocol='{protocol}'\nimu_profile='{profile}'\n"
+                );
+                let params: Params = toml::from_str(&text).unwrap();
+                assert!(params.validate(Path::new("test.toml")).is_ok());
+            }
+        }
+        for text in [
+            "[bus]\nprotocol='feetech'\nimu_protocol='dxl2'\nimu_profile='qinmo'\n",
+            "[bus]\nprotocol='dynamixel'\nimu_profile='qinmo'\n",
+        ] {
+            let params: Params = toml::from_str(text).unwrap();
+            assert!(params.validate(Path::new("test.toml")).is_err());
+        }
+        assert!(toml::from_str::<Params>("[bus]\nimu_profile='guess'\n").is_err());
     }
 }

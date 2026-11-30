@@ -22,6 +22,8 @@ pub struct Sensors {
     /// [`crate::bus`] takes the absolute value as it unpacks the word — because what every
     /// consumer so far wants is load. It is not recoverable from `velocities`: a joint holding
     /// a squat or a foot taking weight is near-zero velocity at non-zero current.
+    /// A backend with an unknown current scale reports `NaN` and returns false from
+    /// [`RobotIo::measures_load`], as Feetech does, so unavailable load is never zero load.
     pub currents_ma: [f64; NUM_JOINTS],
     pub imu: ImuData,
 }
@@ -136,6 +138,11 @@ pub trait RobotIo {
         true
     }
 
+    /// Per-joint feedback-loss holds; other joints keep their current targets.
+    fn held_joint_positions(&self) -> [Option<f64>; NUM_JOINTS] {
+        [None; NUM_JOINTS]
+    }
+
     /// Set the position P gain on every joint.
     ///
     /// Here rather than in the bus layer alone because it is what makes "go limp" mean
@@ -179,6 +186,27 @@ pub trait RobotIo {
     /// someone counts it, which is why it is counted.
     fn imu_stale(&self) -> ImuStale {
         ImuStale::default()
+    }
+
+    /// Native Feetech evidence; no extra transaction and no second port owner.
+    fn feetech_diagnostics(&self) -> Option<crate::feetech::FeetechDiagnostics> {
+        None
+    }
+
+    /// An owned numeric snapshot for reporting, never another bus transaction.
+    fn feetech_snapshot(&self) -> Option<crate::feetech_snapshot::Snapshot> {
+        None
+    }
+
+    /// Retained acquisition evidence, separate from formatting a diagnostic report.
+    fn feetech_sync_trace(&self) -> Option<&crate::feetech::SyncTrace> {
+        None
+    }
+
+    /// The native backend reads only the guard's flags, without copying telemetry
+    /// and register snapshots. Diagnostic-only backends retain the same semantics.
+    fn feetech_control_status(&self) -> Option<crate::feetech::FeetechControlStatus> {
+        self.feetech_diagnostics().as_ref().map(Into::into)
     }
 
     /// Has the orientation filter converged? False for the first moments after startup.

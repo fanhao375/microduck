@@ -12,7 +12,7 @@
 //! Every slot is stamped, because the loop's real question is never "what is the value" but
 //! "how old is it". That is what the deadman reads.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// "No mode switch pending" in [`Intents::mode_switch`].
@@ -41,6 +41,7 @@ const POWER_RELAX: u8 = 2;
 
 /// "No emotion pending" in [`Intents::emotion`].
 const EMOTION_NONE: u32 = u32::MAX;
+const POWER_HOME: u8 = 3;
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -159,9 +160,10 @@ pub struct Intents {
     /// Mouth opening, 0..1, as `f64::to_bits`. Continuous like the twist, unstamped like
     /// the pose — a mouth left open by a dead client is exactly what the prototype does.
     mouth: std::sync::atomic::AtomicU64,
-    /// Whether the policy should drive. Discrete, so a plain flag rather than a slot.
-    enabled: AtomicBool,
-    /// A pending `robot.init` / `robot.relax`, as [`PowerRequest`].
+    /// Low bit is enabled; upper bits identify each explicit start, atomically.
+    /// A stop/start between loop ticks must still get the HOME check.
+    enabled: AtomicU64,
+    /// A pending torque or already-powered HOME request, as [`PowerRequest`].
     ///
     /// A request rather than a flag, and taken rather than read: powering the joints is an *edge*,
     /// not a state the loop should keep re-applying. One `set_torque` is a bus transaction per
@@ -200,6 +202,10 @@ pub struct Intents {
     /// A pending emotion, by its index in the loaded library, or [`EMOTION_NONE`]. The last
     /// request wins, as with the mode switch.
     emotion: std::sync::atomic::AtomicU32,
+    /// R17 manual recovery, stamped against the current enable generation. A
+    /// stop after the loop takes the request must still cancel its activation.
+    home_skill: ArcSwapOption<RecoveryRequest>,
+    home_skill_cancel: AtomicU64,
     /// A shutdown was requested. A level, not an edge: once asked, the sequence runs.
     shutdown: AtomicBool,
     /// A rest was requested: the shutdown's sit and rest pose, ending limp instead of powered off.
@@ -263,6 +269,17 @@ pub enum PowerRequest {
     Init,
     /// Torque off. The robot collapses if nothing holds it.
     Relax,
+    /// Return already-powered joints directly HOME, without a new torque edge or ramp.
+    Home,
+}
+
+/// A manual LB edge, tied to the enable state that accepted it. This remains
+/// internal; both the physical and web pad still send `robot.do stand_test`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryRequest {
+    pub index: usize,
+    enable_state: u64,
+    cancel_generation: u64,
 }
 
 /// What the loop reads at the top of a tick.
@@ -278,6 +295,7 @@ pub struct Snapshot {
     /// The head smoothing rate the latest `robot.head` asked for; `None` is the shared one.
     pub head_alpha: Option<f64>,
     pub enabled: bool,
+    pub enable_generation: u64,
     /// The body-pose intent. The loop smooths `body` into `command.body` itself, because
     /// smoothing is per-tick state the intent slots must not own.
     pub pose: PoseIntent,
@@ -311,7 +329,7 @@ impl Intents {
             head_alpha: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()),
             pose: ArcSwap::from_pointee(PoseIntent::default()),
             mouth: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
-            enabled: AtomicBool::new(false),
+            enabled: AtomicU64::new(0),
             power: AtomicU8::new(POWER_NONE),
             theremin: AtomicU8::new(THEREMIN_NONE),
             laser: AtomicU8::new(THEREMIN_NONE),
@@ -322,6 +340,8 @@ impl Intents {
             chorale_heard: std::sync::Mutex::new(Vec::new()),
             skills: std::sync::atomic::AtomicU32::new(0),
             emotion: std::sync::atomic::AtomicU32::new(EMOTION_NONE),
+            home_skill: ArcSwapOption::empty(),
+            home_skill_cancel: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             rest: AtomicBool::new(false),
             mode_switch: AtomicU8::new(MODE_NONE),
@@ -441,6 +461,68 @@ impl Intents {
         }
     }
 
+    pub fn request_home_skill(&self, index: usize) {
+        if index < MAX_SKILLS {
+            self.home_skill.store(Some(Arc::new(RecoveryRequest {
+                index,
+                enable_state: self.enabled.load(Ordering::Relaxed),
+                cancel_generation: self.home_skill_cancel.load(Ordering::Relaxed),
+            })));
+        }
+    }
+
+    pub fn take_home_skill(&self) -> Option<RecoveryRequest> {
+        self.home_skill.swap(None).map(|request| *request)
+    }
+
+    pub fn home_skill_pending(&self) -> bool {
+        self.home_skill.load().is_some()
+    }
+
+    pub fn home_skill_current(&self, request: RecoveryRequest) -> bool {
+        self.home_skill_cancel.load(Ordering::Relaxed) == request.cancel_generation
+    }
+
+    /// An intervening stop wins even after the loop consumed this LB edge.
+    /// Compare and enable in one atomic operation rather than overwriting a
+    /// newer Select/Start with an unconditional `set_enabled(true)`.
+    pub fn activate_home_skill(&self, request: RecoveryRequest) -> bool {
+        if self.home_skill_cancel.load(Ordering::Relaxed) != request.cancel_generation {
+            return false;
+        }
+        let next = if request.enable_state & 1 == 0 {
+            request.enable_state.wrapping_add(3)
+        } else {
+            request.enable_state
+        };
+        if self
+            .enabled
+            .compare_exchange(
+                request.enable_state,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        if self.home_skill_cancel.load(Ordering::Relaxed) != request.cancel_generation {
+            // Init leaves ordinary policy enable alone, but cancels an LB that
+            // was already taken. Undo only our own disabled -> enabled edge.
+            if request.enable_state & 1 == 0 {
+                let _ = self.enabled.compare_exchange(
+                    next,
+                    next.wrapping_add(2) & !1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+            return false;
+        }
+        true
+    }
+
     /// Queue a sound for the loop's next tick. The wheee is the exception — it is a level,
     /// not an event, so it lands in its stamped slot instead of the mask (a bare
     /// `tag: wheee` with no `hold` is a hold that immediately starts decaying: one short
@@ -526,6 +608,7 @@ impl Intents {
 
     /// Ask for the sit-then-power-off sequence.
     pub fn request_shutdown(&self) {
+        self.cancel_home_skill();
         self.shutdown.store(true, Ordering::Relaxed);
     }
 
@@ -536,6 +619,7 @@ impl Intents {
 
     /// Ask for a rest — see `robot.rest`.
     pub fn request_rest(&self) {
+        self.cancel_home_skill();
         self.rest.store(true, Ordering::Relaxed);
     }
 
@@ -544,19 +628,51 @@ impl Intents {
         self.rest.swap(false, Ordering::Relaxed)
     }
 
+    fn cancel_home_skill(&self) {
+        self.home_skill_cancel.fetch_add(1, Ordering::Relaxed);
+        self.home_skill.store(None);
+    }
+
     pub fn set_enabled(&self, on: bool) {
-        self.enabled.store(on, Ordering::Relaxed);
+        if !on {
+            self.cancel_home_skill();
+            // A later enable starts a new episode, not a button queued before HOME.
+            self.skills.store(0, Ordering::Relaxed);
+        }
+        let _ = self
+            .enabled
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                Some(if on && value & 1 == 0 {
+                    value.wrapping_add(3)
+                } else if !on {
+                    // A second stop while already disabled still cancels an LB
+                    // edge taken before that stop.
+                    value.wrapping_add(2) & !1
+                } else {
+                    value
+                })
+            });
     }
 
     /// The current enable state — what `robot.enable`'s `toggle` flips. The loop reads its
     /// copy through [`Self::snapshot`]; this is for the IPC side, which owns the toggle.
     pub fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.enabled.load(Ordering::Relaxed) & 1 != 0
     }
 
     /// Ask the loop to power the joints and stand up.
     pub fn request_init(&self) {
+        self.cancel_home_skill();
+        self.skills.store(0, Ordering::Relaxed);
         self.power.store(POWER_INIT, Ordering::Relaxed);
+    }
+
+    /// HOME after explicit policy stop is direct, unlike an Init bring-up ramp.
+    /// Sharing the one-shot slot retains the existing last-request-wins ordering.
+    pub fn request_home_hold(&self) {
+        self.cancel_home_skill();
+        self.skills.store(0, Ordering::Relaxed);
+        self.power.store(POWER_HOME, Ordering::Relaxed);
     }
 
     /// Ask the loop to cut power to the joints.
@@ -565,7 +681,7 @@ impl Intents {
     /// Ask the loop to reboot these servos (empty = all). Clears `enabled` for the same reason
     /// [`Self::request_relax`] does: the robot comes back up when someone asks, not mid-reboot.
     pub fn request_reboot_motors(&self, ids: Vec<u8>) {
-        self.enabled.store(false, Ordering::Relaxed);
+        self.set_enabled(false);
         if let Ok(mut slot) = self.reboot_motors.lock() {
             *slot = Some(ids);
         }
@@ -582,7 +698,7 @@ impl Intents {
 
     /// keep driving, and leaving that flag set would have the next tick bring it straight back up.
     pub fn request_relax(&self) {
-        self.enabled.store(false, Ordering::Relaxed);
+        self.set_enabled(false);
         self.power.store(POWER_RELAX, Ordering::Relaxed);
     }
 
@@ -700,6 +816,7 @@ impl Intents {
         match self.power.swap(POWER_NONE, Ordering::Relaxed) {
             POWER_INIT => Some(PowerRequest::Init),
             POWER_RELAX => Some(PowerRequest::Relax),
+            POWER_HOME => Some(PowerRequest::Home),
             _ => None,
         }
     }
@@ -709,6 +826,7 @@ impl Intents {
         let twist = self.twist.load();
         let head = self.head.load();
         let pose = **self.pose.load();
+        let enabled = self.enabled.load(Ordering::Relaxed);
         Snapshot {
             command: Command {
                 twist: twist.value,
@@ -724,7 +842,8 @@ impl Intents {
                 self.head_alpha.load(std::sync::atomic::Ordering::Relaxed),
             ))
             .filter(|a| !a.is_nan()),
-            enabled: self.enabled.load(Ordering::Relaxed),
+            enabled: enabled & 1 != 0,
+            enable_generation: enabled >> 1,
             pose,
             mouth: f64::from_bits(self.mouth.load(std::sync::atomic::Ordering::Relaxed)),
         }
@@ -738,6 +857,87 @@ mod tests {
     /// The hold's three states, which the ride's two different exits depend on. A `false`
     /// from a live client and a `true` that went stale must not read the same: one cuts the
     /// ride, the other plays it out.
+    #[test]
+    fn stop_and_start_between_ticks_has_a_new_generation() {
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        let first = intents.snapshot();
+        intents.set_enabled(true);
+        assert_eq!(
+            intents.snapshot().enable_generation,
+            first.enable_generation
+        );
+        intents.set_enabled(false);
+        intents.set_enabled(true);
+        let next = intents.snapshot();
+        assert!(first.enabled && next.enabled);
+        assert_ne!(first.enable_generation, next.enable_generation);
+    }
+
+    #[test]
+    fn home_discards_pending_skills_and_recovery_and_uses_the_existing_one_shot_slot() {
+        for request in 0..3 {
+            let intents = Intents::new();
+            intents.request_ground_pick();
+            intents.request_sit_toggle();
+            intents.request_skill(0);
+            intents.request_skill(4); // Any configurable kick shares the same request mask.
+            intents.request_home_skill(2);
+            match request {
+                0 => intents.set_enabled(false),
+                1 => intents.request_init(),
+                _ => intents.request_home_hold(),
+            }
+            assert!(!intents.take_skills().any());
+            assert!(!intents.home_skill_pending());
+            assert!(!intents.enabled());
+        }
+
+        let intents = Intents::new();
+        intents.request_home_hold();
+        intents.request_relax();
+        assert_eq!(intents.take_power_request(), Some(PowerRequest::Relax));
+        assert_eq!(intents.take_power_request(), None);
+        intents.request_relax();
+        intents.request_home_hold();
+        assert_eq!(intents.take_power_request(), Some(PowerRequest::Home));
+        assert_eq!(intents.take_power_request(), None);
+        intents.request_home_hold();
+        intents.request_init();
+        assert_eq!(intents.take_power_request(), Some(PowerRequest::Init));
+        assert_eq!(intents.take_power_request(), None);
+    }
+
+    /// A user stop must invalidate an LB request already consumed by the loop,
+    /// including Init from padd's local `up=false` branch after limp recovery.
+    #[test]
+    fn taken_recovery_cannot_outlive_stop_init_relax_or_shutdown() {
+        for cancel in 0..6 {
+            let intents = Intents::new();
+            intents.request_home_skill(0);
+            let request = intents.take_home_skill().unwrap();
+            match cancel {
+                0 => intents.set_enabled(false),
+                1 => intents.request_init(),
+                2 => intents.request_relax(),
+                3 => intents.request_shutdown(),
+                4 => intents.request_reboot_motors(vec![]),
+                _ => intents.request_rest(),
+            }
+            assert!(
+                !intents.activate_home_skill(request),
+                "cancel path {cancel}"
+            );
+            assert!(!intents.enabled());
+            assert!(!intents.home_skill_pending());
+        }
+        let intents = Intents::new();
+        intents.request_home_skill(2);
+        let request = intents.take_home_skill().unwrap();
+        assert!(intents.activate_home_skill(request));
+        assert!(intents.enabled());
+    }
+
     #[test]
     fn a_stale_hold_reads_as_decayed_not_released() {
         use duck_ipc_proto::{SoundParams, SoundTag};

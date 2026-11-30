@@ -5,9 +5,11 @@
 //!
 //! ## What it does not do
 //!
-//! **The local signalling server does not authenticate.** It therefore binds to loopback by
-//! default; the remote bridge authenticates before forwarding a session to it. Explicitly
-//! binding a LAN address exposes camera and control to every peer that can reach that address.
+//! **The local signalling server does not authenticate.** Upstream therefore binds it to
+//! loopback by default; the remote bridge authenticates before forwarding a session to it.
+//! Binding a LAN address exposes camera and control to every peer that can reach that address.
+//! The replica's default is still all interfaces (see `--host`), because that is what the 1104
+//! card's `mediad` does and what its console's camera page dials; `--host 127.0.0.1` closes it.
 //!
 //! **It is not on the recovery path.** If `mediad` will not start, the robot still walks, still
 //! takes an update, and is still reachable over Bluetooth. That is why it may depend on a plugin
@@ -23,9 +25,14 @@ use clap::Parser;
 struct Args {
     /// Where to bind the signalling server.
     ///
-    /// Also used for the unauthenticated console and snapshot endpoint. Keep loopback-only
-    /// until an authenticated local gateway is available. A LAN bind is for controlled benches.
-    #[arg(long, default_value = "127.0.0.1")]
+    /// Also used for the unauthenticated console and snapshot endpoint.
+    ///
+    /// All interfaces by default on the replica, as the 1104 card's `mediad` had it: the card
+    /// starts this program with no arguments, and Studio's camera page on plain http — and
+    /// anything else on the LAN that already dials 8443 — connects to it directly. Upstream's
+    /// loopback-only default would take that away from a card that has it today. Pass
+    /// `--host 127.0.0.1` to keep it to the board.
+    #[arg(long, default_value = "0.0.0.0")]
     host: String,
 
     /// The signalling server's port. 8443 is what `webrtcsink`'s own signaller defaults to, so a
@@ -816,9 +823,13 @@ fn main() -> ExitCode {
 mod security_defaults {
     use super::*;
 
+    /// The 1104 card starts `mediad` with no arguments and its camera page dials the board's
+    /// 8443 from the LAN: the replica keeps that reachable, and loopback-only is one flag away.
     #[test]
-    fn local_listeners_are_not_exposed_by_default() {
+    fn the_replica_keeps_the_1104_cards_lan_listeners_by_default() {
         let args = Args::try_parse_from(["mediad"]).unwrap();
+        assert_eq!(args.host, "0.0.0.0");
+        let args = Args::try_parse_from(["mediad", "--host", "127.0.0.1"]).unwrap();
         assert_eq!(args.host, "127.0.0.1");
     }
 }

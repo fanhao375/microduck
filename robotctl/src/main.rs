@@ -371,6 +371,11 @@ enum Namespace {
         /// the editor's dev-board row, which is absent when this file is.
         #[arg(long, default_value = dev_daemon::UPDATER_CONFIG)]
         updater_config: PathBuf,
+
+        /// Validate captured {base,user} JSON from stdin with no filesystem or service access.
+        /// Emits one JSON {valid,error} answer, including for malformed or invalid input.
+        #[arg(long, conflicts_with_all = ["file", "list", "json", "allow_dev_daemon"])]
+        validate_stdin: bool,
     },
 
     /// The gamepad. Pair one, see what is paired, forget one.
@@ -1960,6 +1965,37 @@ impl Client {
     fn connect_to(service: &'static str, path: &std::path::Path) -> Result<Self, Failure> {
         let stream = UnixStream::connect(path)
             .map_err(|e| Failure::new(exit::UNREACHABLE, unreachable_hint(service, path, &e)))?;
+        Self::from_stream(service, stream)
+    }
+
+    /// Offline edits are permitted only when no daemon is listening. Access and setup failures
+    /// must stay failures, or a denied server could be bypassed through a local config write.
+    fn connect_if_present(service: &'static str, path: &Path) -> Result<Option<Self>, Failure> {
+        let stream = match UnixStream::connect(path) {
+            Ok(stream) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(Failure::new(
+                    if error.kind() == std::io::ErrorKind::PermissionDenied {
+                        exit::DENIED
+                    } else {
+                        exit::UNREACHABLE
+                    },
+                    unreachable_hint(service, path, &error),
+                ));
+            }
+        };
+        Self::from_stream(service, stream).map(Some)
+    }
+
+    fn from_stream(service: &'static str, stream: UnixStream) -> Result<Self, Failure> {
         let writer = stream
             .try_clone()
             .map_err(|e| Failure::new(exit::FAILED, format!("could not split the socket: {e}")))?;
@@ -5231,32 +5267,83 @@ fn run_pad_bindings(
     config: &Path,
     command: PadCommand,
 ) -> Result<(), Failure> {
-    let bindings = configure::pad_bindings(config).map_err(|e| Failure::new(exit::FAILED, e))?;
+    let mut client = Client::connect_if_present("robotd", robot_socket)?;
+    if let Some(client) = client.as_mut() {
+        client.hello()?;
+    }
+    let local = if client.is_none() {
+        Some(configure::pad_bindings(config).map_err(|e| Failure::new(exit::FAILED, e))?)
+    } else {
+        None
+    };
+    let report: proto::PadBindingsResult = match client.as_mut() {
+        Some(client) => decode(&result_of(client.call(&proto::Call::PadBindings)?)?)?,
+        None => {
+            let bindings = local.as_ref().expect("offline bindings loaded");
+            proto::PadBindingsResult {
+                bindings: bindings
+                    .profile
+                    .buttons()
+                    .iter()
+                    .map(|button| {
+                        let skill = bindings.skill(button).expect("profile button");
+                        proto::PadBinding {
+                            button: (*button).into(),
+                            skill: skill.into(),
+                            overridden: Some(skill) != bindings.profile.default_skill(button),
+                            error: None,
+                        }
+                    })
+                    .collect(),
+            }
+        }
+    };
+    // A malformed config is reported per button by the daemon. Empty valid bindings have no
+    // error, so this cannot confuse an intentionally disabled layout with a failed read.
+    if !report.bindings.is_empty()
+        && report
+            .bindings
+            .iter()
+            .all(|b| b.skill.is_empty() && b.error.is_some())
+    {
+        return Err(Failure::new(
+            exit::FAILED,
+            report.bindings[0].error.clone().unwrap_or_default(),
+        ));
+    }
+    let names = report
+        .bindings
+        .iter()
+        .map(|b| b.button.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let find = |button: &str| report.bindings.iter().find(|b| b.button == button);
 
     if let PadCommand::Bindings { json } = command {
         if json {
-            let map: std::collections::BTreeMap<&str, &str> = robotd_params::PadParams::BUTTONS
+            let map: std::collections::BTreeMap<&str, &str> = report
+                .bindings
                 .iter()
-                .map(|b| (*b, bindings.skill(b).unwrap_or_default()))
+                .map(|b| (b.button.as_str(), b.skill.as_str()))
                 .collect();
             println!("{}", compact(&map));
             return Ok(());
         }
-        // What the robot has, so a binding naming something it does not can be marked rather
-        // than merely listed. Absent when the robot is down, which is not this command's problem.
-        let known = robot_skills(robot_socket);
-        for button in robotd_params::PadParams::BUTTONS {
-            let skill = bindings.skill(button).unwrap_or_default();
-            let note = match (&known, skill) {
-                (_, "") => "  (nothing)",
-                (Some(known), s) if !known.iter().any(|k| k == s) => {
-                    "  — this robot has no such skill"
-                }
-                _ => "",
-            };
-            println!("{button:10}  {skill}{note}");
+        for binding in &report.bindings {
+            let note = binding
+                .error
+                .as_deref()
+                .map(|e| format!("  — {e}"))
+                .unwrap_or_else(|| {
+                    if binding.skill.is_empty() {
+                        "  (nothing)".into()
+                    } else {
+                        String::new()
+                    }
+                });
+            println!("{:10}  {}{note}", binding.button, binding.skill);
         }
-        if known.is_some() {
+        if client.is_some() {
             println!(
                 "\n`robotctl pad bind <button> <skill>` changes one; padd picks it up within a second."
             );
@@ -5267,52 +5354,33 @@ fn run_pad_bindings(
     }
 
     if let PadCommand::Reset { button, json } = command {
-        let buttons: Vec<&str> = match &button {
-            Some(name) if bindings.skill(name).is_none() => {
-                return Err(Failure::new(
-                    exit::USAGE,
-                    format!(
-                        "no bindable button called {name:?}; expected one of {}",
-                        robotd_params::PadParams::names()
-                    ),
-                ));
-            }
-            Some(name) => vec![name.as_str()],
-            None => robotd_params::PadParams::BUTTONS.to_vec(),
-        };
-
-        let defaults = robotd_params::PadParams::default();
-        // Only the ones that are not already the default, so "reset" on an untouched robot says
-        // so rather than reporting five changes it did not make.
-        let changing: Vec<&str> = buttons
-            .iter()
-            .copied()
-            .filter(|b| bindings.skill(b) != defaults.skill(b))
-            .collect();
-
-        if changing.is_empty() {
-            if json {
-                println!("{}", compact(&serde_json::json!({ "reset": [] })));
-            } else {
-                println!("already the default");
-            }
-            return Ok(());
+        if let Some(name) = button.as_deref()
+            && find(name).is_none()
+        {
+            return Err(Failure::new(
+                exit::USAGE,
+                format!("no bindable button called {name:?}; expected one of {names}"),
+            ));
         }
-
-        ensure_recordable(config)?;
+        let changing = report
+            .bindings
+            .iter()
+            .filter(|b| b.overridden && button.as_deref().is_none_or(|name| name == b.button))
+            .map(|b| b.button.as_str())
+            .collect::<Vec<_>>();
         for name in &changing {
-            let default = defaults.skill(name).unwrap_or_default();
-            configure::bind_pad(config, name, default)
-                .map_err(|e| Failure::new(exit::FAILED, e))?;
+            write_pad_binding(client.as_mut(), config, local.as_ref(), name, None)?;
         }
         if json {
             println!("{}", compact(&serde_json::json!({ "reset": changing })));
-            return Ok(());
+        } else if changing.is_empty() {
+            println!("already the default");
+        } else {
+            for name in &changing {
+                println!("{name} reset to its default");
+            }
+            println!("  padd picks this up within a second");
         }
-        for name in &changing {
-            println!("{name} runs {}", defaults.skill(name).unwrap_or_default());
-        }
-        println!("  padd picks this up within a second");
         return Ok(());
     }
 
@@ -5324,69 +5392,65 @@ fn run_pad_bindings(
     else {
         unreachable!("only bindings, bind and reset reach here");
     };
-
-    if bindings.skill(&button).is_none() {
+    if find(&button).is_none() {
         return Err(Failure::new(
             exit::USAGE,
-            format!(
-                "no bindable button called {button:?}; expected one of {}",
-                robotd_params::PadParams::names()
-            ),
+            format!("no bindable button called {button:?}; expected one of {names}"),
         ));
     }
-
-    // Checked against the robot, not against anything here. An unknown name would otherwise
-    // become a button that does nothing, discovered by pressing it.
-    if !skill.is_empty()
-        && let Some(known) = robot_skills(robot_socket)
-        && !known.contains(&skill)
-    {
-        return Err(Failure::new(
-            exit::USAGE,
-            format!(
-                "this robot has no skill called {skill:?} — it has {}",
-                if known.is_empty() {
-                    "none".to_owned()
-                } else {
-                    known.join(", ")
-                }
-            ),
-        ));
-    }
-
-    ensure_recordable(config)?;
-    configure::bind_pad(config, &button, &skill).map_err(|e| Failure::new(exit::FAILED, e))?;
-
+    write_pad_binding(
+        client.as_mut(),
+        config,
+        local.as_ref(),
+        &button,
+        Some(&skill),
+    )?;
     if json {
         println!(
             "{}",
             compact(&serde_json::json!({ "button": button, "skill": skill }))
         );
-        return Ok(());
-    }
-    if skill.is_empty() {
-        println!("{button} does nothing now");
     } else {
-        println!("{button} runs {skill}");
+        if skill.is_empty() {
+            println!("{button} does nothing now");
+        } else {
+            println!("{button} runs {skill}");
+        }
+        println!("  padd picks this up within a second");
     }
-    println!("  padd picks this up within a second");
     Ok(())
 }
 
-/// The one-shot skills the robot says it has, or `None` if it is not answering.
-///
-/// From `robot.subscribe`'s acknowledgement, which is where a client learns what a robot can do
-/// now that the set is config rather than five compiled-in names.
-fn robot_skills(robot_socket: &Path) -> Option<Vec<String>> {
-    let mut client = Client::connect_to("robotd", robot_socket).ok()?;
-    client.hello().ok()?;
-    let result = client
-        .call(&proto::Call::RobotSubscribe(proto::SubscribeParams {
-            hz: Some(1),
-        }))
-        .ok()?;
-    let ack: proto::SubscribeResult = result.result_as().ok()?;
-    Some(ack.skills)
+fn write_pad_binding(
+    client: Option<&mut Client>,
+    config: &Path,
+    local: Option<&robotd_params::PadBindings>,
+    button: &str,
+    skill: Option<&str>,
+) -> Result<(), Failure> {
+    if let Some(client) = client {
+        let result: proto::IntentResult = decode(&result_of(client.call(
+            &proto::Call::PadBind(proto::PadBindParams {
+                button: button.into(),
+                skill: skill.map(str::to_owned),
+            }),
+        )?)?)?;
+        if !result.accepted {
+            return Err(Failure::new(
+                exit::FAILED,
+                result.reason.unwrap_or_else(|| "binding refused".into()),
+            ));
+        }
+        return Ok(());
+    }
+    let local = local.expect("offline bindings loaded");
+    let wanted = skill
+        .or_else(|| local.profile.default_skill(button))
+        .ok_or_else(|| {
+            Failure::new(exit::USAGE, format!("no bindable button called {button:?}"))
+        })?;
+    robotd_params::edit::bind_pad_for_profile(config, local.profile, button, wanted)
+        .map_err(|e| Failure::new(exit::FAILED, e))
 }
 
 fn run_pad(socket: &Path, config: &Path, command: PadCommand) -> Result<(), Failure> {
@@ -5953,8 +6017,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
             json,
             allow_dev_daemon,
             updater_config,
+            validate_stdin,
         } => {
-            let result = if let Some(on) = allow_dev_daemon {
+            let result = if validate_stdin {
+                configure::validate_stdin()
+            } else if let Some(on) = allow_dev_daemon {
                 dev_daemon::run(&updater_config, on)
             } else if list {
                 configure::list(&file, json)
@@ -6339,6 +6406,222 @@ mod tests {
             "{udp}"
         );
         assert!(udp.contains("udp-pad.md"), "{udp}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pad_denied_live_socket_never_falls_back_to_local_edits() {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener, process::CommandExt};
+        const CHILD: &str = "MICRODUCK_TEST_PAD_DENIED_DIR";
+        let check = |dir: &Path| {
+            let result = run_pad_bindings(
+                &dir.join("robot.sock"),
+                &dir.join("local.toml"),
+                PadCommand::Bind {
+                    button: "a".into(),
+                    skill: String::new(),
+                    json: true,
+                },
+            );
+            assert!(
+                result.is_err(),
+                "a denied live socket must not become an offline config edit"
+            );
+        };
+        if let Some(path) = std::env::var_os(CHILD) {
+            check(Path::new(&path));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let original = "# local sentinel\n[bus]\nprotocol = \"feetech\"\n";
+        std::fs::write(dir.path().join("local.toml"), original).unwrap();
+        std::fs::set_permissions(
+            dir.path().join("local.toml"),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        let _listener = UnixListener::bind(dir.path().join("robot.sock")).unwrap();
+        std::fs::set_permissions(
+            dir.path().join("robot.sock"),
+            std::fs::Permissions::from_mode(0),
+        )
+        .unwrap();
+        // Root bypasses socket mode bits. Isolate the permission probe in a child; changing
+        // credentials in this multithreaded test process would affect unrelated tests.
+        if unsafe { libc::geteuid() } == 0 {
+            let runner = dir.path().join("test-runner");
+            std::fs::copy(std::env::current_exe().unwrap(), &runner).unwrap();
+            std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let output = std::process::Command::new(runner)
+                .args([
+                    "--exact",
+                    "tests::pad_denied_live_socket_never_falls_back_to_local_edits",
+                    "--nocapture",
+                ])
+                .env(CHILD, dir.path())
+                .uid(65534)
+                .gid(65534)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        } else {
+            check(dir.path());
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("local.toml")).unwrap(),
+            original
+        );
+    }
+
+    fn pad_permission_response(deny_bind: bool) -> Failure {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("robot.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request: proto::Request = serde_json::from_str(&line).unwrap();
+                let response = match request.as_call().unwrap() {
+                    proto::Call::Hello(_) => proto::Response::ok(
+                        request.id,
+                        &serde_json::json!({"api_version":proto::API_VERSION}),
+                    ),
+                    proto::Call::PadBindings if deny_bind => proto::Response::ok(
+                        request.id,
+                        &serde_json::json!({"bindings":[{"button":"a","skill":"ground_pick","overridden":false}]}),
+                    ),
+                    proto::Call::PadBindings | proto::Call::PadBind(_) => {
+                        let response = proto::Response::err(
+                            request.id,
+                            proto::Error::new(
+                                proto::code::PERMISSION_DENIED,
+                                "private pad permission denied",
+                            ),
+                        );
+                        serde_json::to_writer(&mut stream, &response).unwrap();
+                        stream.write_all(b"\n").unwrap();
+                        break;
+                    }
+                    call => panic!("unexpected call {call:?}"),
+                };
+                serde_json::to_writer(&mut stream, &response).unwrap();
+                stream.write_all(b"\n").unwrap();
+            }
+        });
+        let result = run_pad_bindings(
+            &socket,
+            &dir.path().join("local.toml"),
+            PadCommand::Bind {
+                button: "a".into(),
+                skill: String::new(),
+                json: true,
+            },
+        );
+        peer.join().unwrap();
+        assert!(!dir.path().join("local.toml").exists());
+        result.expect_err("permission denied")
+    }
+
+    #[test]
+    fn pad_bindings_rpc_permission_preserves_reason_and_denied_exit() {
+        let error = pad_permission_response(false);
+        assert_eq!(error.code, exit::DENIED, "{error:?}");
+        assert_eq!(error.message, "private pad permission denied");
+    }
+
+    #[test]
+    fn pad_bind_rpc_permission_preserves_reason_and_denied_exit() {
+        let error = pad_permission_response(true);
+        assert_eq!(error.code, exit::DENIED, "{error:?}");
+        assert_eq!(error.message, "private pad permission denied");
+    }
+
+    #[test]
+    fn pad_reset_uses_the_servers_button_names_and_absent_skill() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("robot.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(peer) => break peer,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < until =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(error) => panic!("CLI never contacted the private daemon: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for index in 0..3 {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request: proto::Request = serde_json::from_str(&line).unwrap();
+                let call = request.as_call().unwrap();
+                let value = match index {
+                    0 => {
+                        assert!(matches!(call, proto::Call::Hello(_)));
+                        serde_json::json!({"api_version": proto::API_VERSION, "version": "0.17.8"})
+                    }
+                    1 => {
+                        assert!(matches!(call, proto::Call::PadBindings));
+                        serde_json::json!({"bindings":[{"button":"dpad_down","skill":"","overridden":true}]})
+                    }
+                    _ => {
+                        let proto::Call::PadBind(p) = call else {
+                            panic!("wrong call: {call:?}")
+                        };
+                        assert_eq!(p.button, "dpad_down");
+                        assert!(p.skill.is_none());
+                        serde_json::to_value(proto::IntentResult::accepted()).unwrap()
+                    }
+                };
+                serde_json::to_writer(
+                    &mut stream,
+                    &proto::Response::ok(request.id.clone(), &value),
+                )
+                .unwrap();
+                stream.write_all(b"\n").unwrap();
+            }
+        });
+        let result = run_pad_bindings(
+            &socket,
+            &dir.path().join("absent.toml"),
+            PadCommand::Reset {
+                button: None,
+                json: true,
+            },
+        );
+        assert!(
+            result.is_ok(),
+            "{}",
+            result.err().map(|e| e.message).unwrap_or_default()
+        );
+        peer.join().unwrap();
+        assert!(
+            !dir.path().join("absent.toml").exists(),
+            "online edits belong to the daemon"
+        );
     }
 
     // ── robotctl policy ──────────────────────────────────────────────────

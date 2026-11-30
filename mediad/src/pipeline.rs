@@ -289,6 +289,7 @@ pub struct Frames(Arc<Shared>);
 /// The reader/callback rendezvous. [`Frames`] is the handle; this is what both ends touch.
 #[derive(Default)]
 struct Shared {
+    capture: std::sync::OnceLock<crate::capture::Capture>,
     latest: Mutex<Latest>,
     /// Signalled when [`Latest::generation`] moves, which is the only thing a reader waits on.
     delivered: std::sync::Condvar,
@@ -325,13 +326,43 @@ impl Frames {
     ///
     /// `None` when no frame arrived within [`FRAME_TIMEOUT`].
     pub fn inspect_next<T>(&self, read: impl FnOnce(&Frame) -> T) -> Option<T> {
+        if let Some(capture) = self.0.capture.get() {
+            capture.wait_active();
+        }
         self.next_capture(|frame| frame.map(read))
     }
 
     /// Ask for the next frame and take a copy of it. `None` when none arrived within
     /// [`FRAME_TIMEOUT`].
     pub fn next_frame(&self) -> Option<Frame> {
+        let _lease = self.0.capture.get().map(|capture| capture.acquire());
+        if self.0.capture.get().is_some_and(|capture| !capture.ready()) {
+            return None;
+        }
         self.next_capture(|frame| frame.cloned())
+    }
+
+    /// Keep the real camera awake for as long as the returned lease lives — for a reader that
+    /// looks continuously through [`Frames::inspect_next`], which on its own never wakes it.
+    /// `None` when nothing owns the camera's demand (a test pattern or a simulated camera, which
+    /// always run).
+    pub fn hold(&self) -> Option<crate::capture::Lease> {
+        self.0.capture.get().map(|capture| capture.acquire())
+    }
+
+    /// Whether the camera is delivering, waiting up to two seconds for a wake-up in progress.
+    /// Always true when nothing owns the camera's demand.
+    pub fn awake(&self) -> bool {
+        self.0.capture.get().is_none_or(|capture| capture.ready())
+    }
+
+    /// A rendezvous whose camera demand is `capture`'s, as [`start`] wires it — for the camera
+    /// owner's own tests, which have no full pipeline.
+    #[cfg(test)]
+    pub(crate) fn owned_by(capture: crate::capture::Capture) -> Self {
+        let frames = Self::default();
+        let _ = frames.0.capture.set(capture);
+        frames
     }
 
     /// Register the demand, wait for the capture that answers it, and read what landed.
@@ -634,7 +665,6 @@ pub fn start(
 
     let consumers: Consumers = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let (channels_tx, channels_rx) = mpsc::channel::<Channel>(4);
-    wire_consumers(&sink, channels_tx, runtime, consumers.clone(), relays)?;
 
     // ── the raw branch ──────────────────────────────────────────────────────
     //
@@ -711,21 +741,38 @@ pub fn start(
         ])
         .context("could not add elements to the pipeline")?;
 
-    // On the capsfilter's src pad, which is the last point before the tee splits the stream —
-    // so this counts every frame the driver delivered, with nothing lossy in between.
+    // Count real source frames, excluding the temporary codec-discovery pattern.
     meter_capture_rate(
-        &capsfilter
-            .static_pad("src")
-            .context("capsfilter has no src pad, which cannot happen")?,
+        &src.static_pad("src").context("source has no src pad")?,
         width,
         height,
         fps,
         consumers.clone(),
     )?;
 
+    let capture = if matches!(&source, Source::Camera(_)) {
+        let (capture, selector) = crate::capture::Capture::install(&pipeline, &src, &caps, &sink)?;
+        let _ = frames.0.capture.set(capture.clone());
+        selector.link(&capsfilter)?;
+        Some(capture)
+    } else {
+        src.link(&capsfilter)?;
+        None
+    };
+    wire_consumers(
+        &sink,
+        channels_tx,
+        runtime,
+        consumers.clone(),
+        relays,
+        capture.clone(),
+    )?;
+    if let Some(branch) = stream_branch.as_ref() {
+        *branch.demand.lock().expect("stream demand") = capture;
+    }
     match flip.as_ref() {
-        Some(flip) => gst::Element::link_many([&src, &capsfilter, flip, &tee]),
-        None => gst::Element::link_many([&src, &capsfilter, &tee]),
+        Some(flip) => gst::Element::link_many([&capsfilter, flip, &tee]),
+        None => gst::Element::link_many([&capsfilter, &tee]),
     }
     .context(
         "could not link the source to the tee. A caps failure here means the source cannot \
@@ -944,6 +991,8 @@ fn build_stream_branch(
         valve,
         encoder,
         encoded,
+        demand: Arc::new(Mutex::new(None)),
+        capture: Arc::new(Mutex::new(None)),
     })
 }
 
@@ -1049,6 +1098,8 @@ pub struct StreamBranch {
     valve: gst::Element,
     encoder: gst::Element,
     pub encoded: Encoded,
+    demand: Arc<Mutex<Option<crate::capture::Capture>>>,
+    capture: Arc<Mutex<Option<crate::capture::Lease>>>,
 }
 
 impl StreamBranch {
@@ -1064,12 +1115,23 @@ impl StreamBranch {
     /// working. `h264parse config-interval=-1` puts SPS and PPS in front of it, so that keyframe
     /// is enough on its own.
     pub fn open(&self) {
+        let mut lease = self.capture.lock().expect("stream capture");
+        if lease.is_none() {
+            *lease = self
+                .demand
+                .lock()
+                .expect("stream demand")
+                .as_ref()
+                .map(|capture| capture.acquire());
+        }
+        drop(lease);
         self.gate(false);
         self.request_keyframe();
     }
 
     pub fn close(&self) {
         self.gate(true);
+        self.capture.lock().expect("stream capture").take();
     }
 
     /// Set the valve's `drop`, and **do not panic if it is the wrong element**.
@@ -2055,13 +2117,21 @@ fn wire_consumers(
     runtime: tokio::runtime::Handle,
     consumers: Consumers,
     relays: Arc<crate::turn::Relays>,
+    capture: Option<crate::capture::Capture>,
 ) -> Result<()> {
     // Counted here rather than inferred from the log, so `robotctl health` can say whether anyone
     // is actually watching. `consumer-removed` is guarded the same way `consumer-added` is: a
     // signal that has moved upstream should degrade the count, not abort the daemon.
     if glib::subclass::signal::SignalId::lookup("consumer-removed", sink.type_()).is_some() {
         let leaving = consumers.clone();
-        sink.connect("consumer-removed", false, move |_| {
+        let capture = capture.clone();
+        sink.connect("consumer-removed", false, move |values| {
+            if let (Some(capture), Some(peer)) = (
+                capture.as_ref(),
+                values.get(1).and_then(|v| v.get::<String>().ok()),
+            ) {
+                capture.peer(&peer, false);
+            }
             // A saturating decrement rather than `fetch_sub`, so a spurious removal cannot wrap
             // the count around to four billion viewers. Spelled as a compare-exchange loop rather
             // than `try_update`/`fetch_update`: `try_update` needs Rust 1.99, which the Yocto
@@ -2102,6 +2172,10 @@ fn wire_consumers(
             .get(1)
             .and_then(|v| v.get::<String>().ok())
             .unwrap_or_else(|| "?".into());
+
+        if let Some(capture) = capture.as_ref() {
+            capture.peer(&peer, true);
+        }
 
         // Before the datachannel, because this is what the *offer* needs and the offer is
         // generated as soon as this handler returns. §6 of `remote-access-design.md`.
@@ -2585,6 +2659,16 @@ fn open_control_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test pattern or a simulated camera has no camera owner (`crate::capture` is installed for
+    /// a real camera only): nothing to hold and always awake, so a laser or ball subscription on
+    /// one runs exactly as it did before the camera learned to sleep.
+    #[test]
+    fn a_source_with_no_camera_owner_needs_no_hold() {
+        let frames = Frames::default();
+        assert!(frames.hold().is_none());
+        assert!(frames.awake());
+    }
 
     /// **A reader gets a frame out of the real pipeline.** The rendezvous tests below stand in
     /// for the appsink; this one runs the appsink, on the test pattern, with every branch the

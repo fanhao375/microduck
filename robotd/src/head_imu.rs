@@ -54,6 +54,16 @@ const BUSES: &[&str] = &[
 #[cfg(target_os = "linux")]
 const ADDRESSES: &[u16] = &[0x6a, 0x6b];
 
+/// Preserve probe order while leaving a host-owned trunk chip entirely untouched.
+#[cfg(target_os = "linux")]
+fn probe_candidates(excluded: Option<(&str, u16)>) -> Vec<(&'static str, u16)> {
+    BUSES
+        .iter()
+        .flat_map(|bus| ADDRESSES.iter().map(move |address| (*bus, *address)))
+        .filter(|candidate| Some(*candidate) != excluded)
+        .collect()
+}
+
 // ---- Registers (ST DS13510; values as in imu_to_dxl firmware/include/lsm6dsv16x.h) ----------
 const FUNC_CFG_ACCESS: u8 = 0x01;
 const FIFO_CTRL3: u8 = 0x09;
@@ -264,6 +274,7 @@ pub fn run(
     status: &HeadImuStatus,
     _frames: &tokio::sync::broadcast::Sender<proto::HeadImuFrame>,
     _shutdown: &std::sync::atomic::AtomicBool,
+    _excluded: Option<(&str, u16)>,
 ) {
     status.lost("the head IMU is on an I2C bus, which exists only on Linux".to_owned());
 }
@@ -359,24 +370,20 @@ mod reader {
         }
     }
 
-    fn find() -> Result<(Chip, String), String> {
+    fn find(excluded: Option<(&str, u16)>) -> Result<(Chip, String), String> {
         let mut last = "no I2C bus to look on".to_owned();
-        for bus in BUSES {
+        for (bus, address) in probe_candidates(excluded) {
             if !std::path::Path::new(bus).exists() {
                 continue;
             }
-            for &address in ADDRESSES {
-                match Chip::open(bus, address).and_then(|mut c| c.read1(WHO_AM_I).map(|w| (c, w))) {
-                    Ok((chip, WHO_AM_I_VALUE)) => {
-                        return Ok((chip, format!("{bus} {address:#04x}")));
-                    }
-                    Ok((_, other)) => {
-                        last = format!(
-                            "{bus} {address:#04x}: WHO_AM_I {other:#04x}, not an LSM6DSV16X"
-                        )
-                    }
-                    Err(e) => last = format!("{bus} {address:#04x}: {e}"),
+            match Chip::open(bus, address).and_then(|mut c| c.read1(WHO_AM_I).map(|w| (c, w))) {
+                Ok((chip, WHO_AM_I_VALUE)) => {
+                    return Ok((chip, format!("{bus} {address:#04x}")));
                 }
+                Ok((_, other)) => {
+                    last = format!("{bus} {address:#04x}: WHO_AM_I {other:#04x}, not an LSM6DSV16X")
+                }
+                Err(e) => last = format!("{bus} {address:#04x}: {e}"),
             }
         }
         Err(last)
@@ -387,13 +394,14 @@ mod reader {
         status: &HeadImuStatus,
         frames: &tokio::sync::broadcast::Sender<proto::HeadImuFrame>,
         shutdown: &AtomicBool,
+        excluded: Option<(&str, u16)>,
     ) {
         let started = Instant::now();
         let period = Duration::from_secs_f64(1.0 / f64::from(WAKE_HZ));
         let mut backoff = RETRY_MIN;
         let mut seq = 0u64;
         while !shutdown.load(Ordering::Acquire) {
-            let (mut chip, at) = match find() {
+            let (mut chip, at) = match find(excluded) {
                 Ok(found) => found,
                 Err(why) => {
                     status.lost(format!("no LSM6DSV16X answered: {why}"));
@@ -486,6 +494,23 @@ mod reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn beta_probe_excludes_only_the_host_owned_i2c_device_and_address() {
+        let all = probe_candidates(None);
+        assert_eq!(all.len(), BUSES.len() * ADDRESSES.len());
+        let excluded = probe_candidates(Some(("/dev/i2c-3", 0x6a)));
+        assert_eq!(excluded.len() + 1, all.len());
+        assert!(!excluded.contains(&("/dev/i2c-3", 0x6a)));
+        assert!(excluded.contains(&("/dev/i2c-3", 0x6b)));
+        assert!(excluded.contains(&("/dev/i2c-4", 0x6a)));
+        assert_eq!(
+            probe_candidates(Some(("/dev/i2c-3", 0x4a))),
+            all,
+            "a BNO08x must not disable the distinct beta head IMU"
+        );
+    }
 
     fn record(tag: u8, data: [u8; 6]) -> [u8; 7] {
         let mut r = [0u8; 7];

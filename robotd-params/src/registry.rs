@@ -107,6 +107,26 @@ pub const REGISTRY: &[Entry] = &[
         "Which electronic board this robot is built on — set when it is provisioned",
     ),
     // ── [bus] ────────────────────────────────────────────────────────────────
+    entry(
+        "bus.protocol",
+        Kind::Choice(&["dynamixel", "feetech"]),
+        "Native servo protocol",
+    ),
+    entry(
+        "bus.imu_protocol",
+        Kind::Choice(&["auto", "feetech", "dxl2"]),
+        "IMU protocol on a native Feetech servo bus; read-only startup detection by default",
+    ),
+    entry(
+        "bus.imu_profile",
+        Kind::Choice(&["legacy", "qinmo"]),
+        "Saved IMU data profile on native Feetech; change with robotd stopped, then verify the mounting again",
+    ),
+    entry(
+        "bus.feetech_calibration",
+        Kind::OptionalPath,
+        "Mounted Feetech calibration",
+    ),
     entry("bus.port", Kind::Text, "Dynamixel serial port device"),
     // Not a feature switch, though it is a `Bool`: the front page is "what does this robot
     // do", and this is "what does this robot's firmware understand". It belongs beside the
@@ -150,6 +170,34 @@ pub const REGISTRY: &[Entry] = &[
         "bus.impact_guard_pwm_fast",
         Kind::Integer,
         "Impact guard: PWM limit at speed, % of PWM Limit",
+    ),
+    // ── [trunk_imu] ──────────────────────────────────────────────────────────
+    // Wiring, like the serial port: set once per board. Not a front-page switch, because
+    // flipping it without commissioning the new sensor's mount leaves motion refused.
+    entry(
+        "trunk_imu.source",
+        Kind::Choice(&["bus", "bno08x", "lsm6dsv16x"]),
+        "Trunk IMU: the servo-bus board, or a BNO08x / LSM6DSV16X module on I²C (needs bus.protocol feetech)",
+    ),
+    entry(
+        "trunk_imu.i2c_device",
+        Kind::Text,
+        "I²C bus a module source is read through",
+    ),
+    entry(
+        "trunk_imu.i2c_address",
+        Kind::Integer,
+        "Module address, decimal: BNO08x 75 = 0x4B / 74 = 0x4A; LSM6DSV16X 107 = 0x6B / 106 = 0x6A",
+    ),
+    entry(
+        "trunk_imu.bno08x_fusion",
+        Kind::Choice(&["chip", "gyro"]),
+        "BNO08x: publish the chip's orientation, or the host's gyro-integrated one",
+    ),
+    entry(
+        "trunk_imu.bno08x_raw_log",
+        Kind::Text,
+        "BNO08x: append every report to this CSV file (absolute path), or off",
     ),
     // ── [control] ────────────────────────────────────────────────────────────
     entry("control.hz", Kind::Integer, "Control loop rate"),
@@ -195,6 +243,11 @@ pub const REGISTRY: &[Entry] = &[
         "Revert a release that fails its gate or its boot, unasked — default off",
     ),
     // ── [policy] ─────────────────────────────────────────────────────────────
+    entry(
+        "policy.custom_only",
+        Kind::Bool,
+        "Require deployment contracts; disable stock fallback",
+    ),
     feature(
         "policy.enabled",
         Kind::Bool,
@@ -1426,21 +1479,21 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Bool,
         "Drive from UDP (netpadd) instead of the Bluetooth pad (padd) — restart both after",
     ),
-    entry("netpad.port", Kind::Integer, "UDP port netpadd listens on"),
+    entry("netpad.port", Kind::Integer, "UDP pad listening port"),
     entry(
         "netpad.max_hz",
         Kind::Integer,
-        "Most intent frames a second sent to robotd, 10–100",
+        "Official netpadd rate cap, 10–100; padd-feetech uses --hz",
     ),
     entry(
         "netpad.stale_ms",
         Kind::Integer,
-        "Nothing new from the UDP client for this long stops the robot — below safety.deadman_ms",
+        "Official netpadd freshness limit, below safety.deadman_ms; unused by padd-feetech",
     ),
     entry(
         "netpad.timeout_ms",
         Kind::Integer,
-        "Silence after which the UDP client counts as gone — at least stale_ms",
+        "Silence after which the UDP client counts as gone; validation follows the input profile",
     ),
     // ── [autonomous] ─────────────────────────────────────────────────────────
     //

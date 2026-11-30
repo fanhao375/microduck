@@ -371,6 +371,10 @@ where
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            // The camera sleeps while nobody needs it (`crate::capture`), and a look only reads
+            // frames that are already flowing — so the subscription itself keeps it awake, for as
+            // long as this thread runs, which is as long as the subscriber stays.
+            let _awake = frames.hold();
             let mut last_seen: Option<Instant> = None;
             let mut next = Instant::now();
             loop {
@@ -384,6 +388,14 @@ where
                 // behind a stall: a camera that went quiet for a second does not owe ten looks.
                 next = (next + Duration::from_secs_f64(1.0 / hz.max(0.1))).max(Instant::now());
 
+                // A camera that would not wake is not waited on for ever: the subscriber's own
+                // staleness check is what lets go, as with a frame that does not arrive.
+                if !frames.awake() {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    continue;
+                }
                 let looked = frames.inspect_next(|frame| {
                     if frame.format != crate::pipeline::CAPTURE_FORMAT {
                         return None;

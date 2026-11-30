@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Gamepad → robot intents"
+default-run = "padd"
+
+[[bin]]
+name = "padd"
+path = "src/main.rs"
+
+[[bin]]
+name = "padd-feetech"
+path = "src/feetech/main.rs"
 
 # Its own crate so a gamepad stack stays out of `robotctl`, which has to work on a broken
 # robot and is part of the recovery path. Nothing here is on that path.
