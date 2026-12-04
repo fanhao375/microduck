@@ -133,7 +133,10 @@ mod tests {
             "no [media.intrinsics] on the card"
         );
         assert!(
-            params.duck_detector.models().is_empty(),
+            params
+                .duck_detector
+                .models(robotd_params::detector_kind(Some("duck")).expect("duck"))
+                .is_empty(),
             "[duck_detector] stays off, as on the card"
         );
 

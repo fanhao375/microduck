@@ -1,9 +1,9 @@
-//! Replica extension of the official 0.21.1 protocol.
+//! Replica extension of the official protocol (0.23.2 base: official v72 + replica = API73).
 use duck_ipc_proto::{API_VERSION, Request};
 
 #[test]
 fn experimental_feetech_runtime_has_an_explicit_api_version() {
-    assert_eq!(API_VERSION, 62);
+    assert_eq!(API_VERSION, 73);
 }
 
 #[test]

@@ -3775,7 +3775,11 @@ async fn control_loop<T: RobotIo>(
                 odom: odometry.position(),
                 yaw: odometry.yaw(),
             };
-            if let Some(drive) = follow.tick(&pose, snapshot.command.head[0], tick_start) {
+            if let Some(drive) = ControlFeatures::of(&state)
+                .follow
+                .then(|| follow.tick(&pose, snapshot.command.head[0], tick_start))
+                .flatten()
+            {
                 let mut block = drive.state;
                 let client_twist = snapshot.twist_age
                     < Duration::from_millis(params.safety.deadman_ms)
@@ -8379,9 +8383,15 @@ struct BorrowedBusStatus<'a, R> {
 /// switches autonomy on by it, and every Feetech `robot.busStatus` report carries it as
 /// `control_features` — so a client is never told a control is there that the daemon then
 /// refuses, or the other way round. Studio reads it instead of guessing from `api_version`.
+///
+/// `follow` (official 0.23, `[follow]`) has no RPC of its own — `[follow] enabled` switches it —
+/// so the loop is what reads it: the follower only drives while it is reported. Like the laser it
+/// needs `robotd` and `mediad` (`media.detect`, and a detector model installed on the board) and
+/// nothing of `autod`, `mapd` or `tofd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 struct ControlFeatures {
     laser_track: bool,
+    follow: bool,
     autonomous: bool,
 }
 
@@ -8393,6 +8403,7 @@ impl ControlFeatures {
     const fn for_backend(feetech: bool) -> Self {
         Self {
             laser_track: true,
+            follow: true,
             autonomous: !feetech || FEETECH_AUTONOMY_ENABLED,
         }
     }
@@ -10549,19 +10560,20 @@ mod tests {
     /// What a backend reports in `control_features` is what `dispatch` does: a reported feature
     /// is accepted, an unreported one refused — both read from `ControlFeatures`, so turning
     /// Feetech autonomy on later moves the report and the refusal together. This round on
-    /// Feetech: laser tracking yes, autonomy no.
+    /// Feetech: laser tracking and following yes, autonomy no.
     #[test]
     fn control_features_say_what_dispatch_accepts() {
         assert_eq!(
             ControlFeatures::for_backend(true),
             ControlFeatures {
                 laser_track: true,
+                follow: true,
                 autonomous: false
             }
         );
         assert_eq!(
             serde_json::to_value(ControlFeatures::for_backend(true)).unwrap(),
-            serde_json::json!({"laser_track": true, "autonomous": false})
+            serde_json::json!({"laser_track": true, "follow": true, "autonomous": false})
         );
         for feetech in [false, true] {
             let mut state = state();
@@ -10640,8 +10652,7 @@ mod tests {
                     serde_json::from_str(&ipc_response(Arc::new(state), query()).await).unwrap();
                 let mut expected = report.clone();
                 if feetech {
-                    expected["control_features"] =
-                        serde_json::json!({"laser_track": true, "autonomous": false});
+                    expected["control_features"] = serde_json::json!({"laser_track": true, "follow": true, "autonomous": false});
                 }
                 assert_eq!(reply["result"], expected, "feetech={feetech}");
             }
@@ -10658,7 +10669,7 @@ mod tests {
             assert_eq!(
                 reply["result"].get("control_features"),
                 feetech
-                    .then(|| serde_json::json!({"laser_track": true, "autonomous": false}))
+                    .then(|| serde_json::json!({"laser_track": true, "follow": true, "autonomous": false}))
                     .as_ref(),
                 "raw report, feetech={feetech}"
             );

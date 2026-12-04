@@ -1075,6 +1075,8 @@ pub(crate) fn action_slots(action: &Action) -> [f32; duck_control::obs::ACTION_L
 /// A mouth-family action covers all 15 joints and drives the mouth like any other. A legacy
 /// action covers 14: the mouth stays at home here, untouched by any output, for the caller to
 /// drive directly.
+/// Official's entry point, kept for its tests; the replica's loop calls [`apply_action_from`].
+#[cfg(test)]
 pub fn apply_action(action: &Action, scale: f64) -> ([f64; NUM_JOINTS], bool) {
     apply_action_from(&DEFAULT_POSITION, action, scale)
 }
