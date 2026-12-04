@@ -40,7 +40,10 @@ def main():
                         request = json.loads(line)
                         method = request.get("method")
                         methods.append(method)
-                        assert method in {"robot.mode", "robot.busStatus", "robot.subscribe"}, request
+                        assert method in {"hello", "robot.mode", "robot.busStatus", "robot.subscribe"}, request
+                        if method == "hello":
+                            # Named for autod (docs/design/autonomous.md §3): it yields to `padd`.
+                            assert request["params"]["client"] == "padd", request
                         if method == "robot.mode":
                             result = {"mode": "walk"}
                         elif method == "robot.busStatus":
@@ -112,7 +115,8 @@ def main():
                 assert not failures, failures
                 if args.expect_revision:
                     assert "rev " + args.expect_revision in (directory / "stderr.log").read_text(), "embedded source revision missing"
-                assert methods and all(method in {"robot.mode", "robot.busStatus", "robot.subscribe"} for method in methods), methods
+                assert methods and all(method in {"hello", "robot.mode", "robot.busStatus", "robot.subscribe"} for method in methods), methods
+                assert "hello" in methods, methods
                 print(json.dumps({"ok": True, "actual_padd_process": True, "robot_methods": methods,
                                   "motion_or_skill_requests": 0, "hardware_devices": 0}, sort_keys=True))
             finally:

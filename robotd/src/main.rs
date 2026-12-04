@@ -8395,9 +8395,17 @@ struct ControlFeatures {
     autonomous: bool,
 }
 
-/// The Feetech candidate's autonomy — `robot.autonomous` and autonomous soccer — is off this
-/// round. Turning it on is this one constant: the refusals and the reported feature follow it.
-const FEETECH_AUTONOMY_ENABLED: bool = false;
+/// The Feetech robot's autonomy — `robot.autonomous` and autonomous soccer — accepted and
+/// reported. Everything `autod` asks of `robotd` is the Feetech loop's as much as the official
+/// one's: the state stream (policy label, fall, `move.source`, head joints, gravity, odometry,
+/// hearing, laser and soccer blocks), `robot.head` with `alpha`, body pose, mouth, sounds,
+/// `ground_pick` / `sit_toggle` and the laser and soccer switches. Two things stay the Feetech
+/// loop's own and `autod` is not let past them: `robot.enable {on: true}` still needs a verified
+/// HOME and an upright robot (so the brain cannot stand a limp robot up by itself — Start on the
+/// pad, or Studio's HOME, first), and the switch still starts every boot from
+/// `[autonomous] enabled`, off by default. The pad's handoff is `padd-feetech`'s (`autonomy.rs`).
+/// This one constant moves the refusals and the reported feature together.
+const FEETECH_AUTONOMY_ENABLED: bool = true;
 
 impl ControlFeatures {
     const fn for_backend(feetech: bool) -> Self {
@@ -10510,9 +10518,10 @@ mod tests {
     }
 
     /// Feetech: laser tracking switches on and off as on the official robot; autonomous soccer
-    /// and the duck on its own stay refused this round; manual soccer is the pad's and passes.
+    /// and the duck on its own are accepted as on the official robot; manual soccer is the pad's
+    /// and passes.
     #[test]
-    fn feetech_tracks_the_laser_but_refuses_autonomy_and_keeps_manual_soccer() {
+    fn feetech_tracks_the_laser_takes_autonomy_and_keeps_manual_soccer() {
         let mut state = state();
         state.feetech = true;
         let intents = Intents::new();
@@ -10525,23 +10534,34 @@ mod tests {
             assert!(reply.error.is_none(), "laser {active}: {:?}", reply.error);
             assert_eq!(intents.take_laser_request(), Some(active));
         }
-        for request in [
-            proto::Call::RobotSoccer(proto::SoccerParams {
+        // The duck on its own: on, read back by `robot.mode` (which the pad daemons and `autod`
+        // poll), and off again — switching it off takes the laser and the brain's ball game with it.
+        let accepted =
+            |reply: proto::Response| reply.result_as::<proto::IntentResult>().unwrap().accepted;
+        assert!(accepted(call(proto::Call::RobotAutonomous(
+            proto::AutonomyParams { active: true }
+        ))));
+        assert!(intents.autonomous());
+        let mode = call(proto::Call::RobotMode)
+            .result_as::<proto::ModeResult>()
+            .unwrap();
+        assert!(mode.autonomous, "robot.mode says the duck is on its own");
+        assert!(accepted(call(proto::Call::RobotSoccer(
+            proto::SoccerParams {
                 active: true,
                 autonomous: true,
-            }),
-            proto::Call::RobotAutonomous(proto::AutonomyParams { active: true }),
-        ] {
-            assert!(
-                !call(request)
-                    .result_as::<proto::IntentResult>()
-                    .unwrap()
-                    .accepted
-            );
-        }
-        assert!(!intents.soccer().active);
+            }
+        ))));
+        assert!(intents.soccer().active && intents.soccer().autonomous);
+        assert!(accepted(call(proto::Call::RobotAutonomous(
+            proto::AutonomyParams { active: false }
+        ))));
         assert!(!intents.autonomous());
-        assert_eq!(intents.take_laser_request(), None);
+        assert!(
+            !intents.soccer().active,
+            "switching the duck off ends its ball game"
+        );
+        assert_eq!(intents.take_laser_request(), Some(false));
 
         let request = proto::Call::RobotSoccer(proto::SoccerParams {
             active: true,
@@ -10559,8 +10579,8 @@ mod tests {
 
     /// What a backend reports in `control_features` is what `dispatch` does: a reported feature
     /// is accepted, an unreported one refused — both read from `ControlFeatures`, so turning
-    /// Feetech autonomy on later moves the report and the refusal together. This round on
-    /// Feetech: laser tracking and following yes, autonomy no.
+    /// Feetech autonomy on moved the report and the refusal together. On Feetech: laser
+    /// tracking, following and autonomy, as on the official robot.
     #[test]
     fn control_features_say_what_dispatch_accepts() {
         assert_eq!(
@@ -10568,12 +10588,12 @@ mod tests {
             ControlFeatures {
                 laser_track: true,
                 follow: true,
-                autonomous: false
+                autonomous: true
             }
         );
         assert_eq!(
             serde_json::to_value(ControlFeatures::for_backend(true)).unwrap(),
-            serde_json::json!({"laser_track": true, "follow": true, "autonomous": false})
+            serde_json::json!({"laser_track": true, "follow": true, "autonomous": true})
         );
         for feetech in [false, true] {
             let mut state = state();
@@ -10652,7 +10672,7 @@ mod tests {
                     serde_json::from_str(&ipc_response(Arc::new(state), query()).await).unwrap();
                 let mut expected = report.clone();
                 if feetech {
-                    expected["control_features"] = serde_json::json!({"laser_track": true, "follow": true, "autonomous": false});
+                    expected["control_features"] = serde_json::json!({"laser_track": true, "follow": true, "autonomous": true});
                 }
                 assert_eq!(reply["result"], expected, "feetech={feetech}");
             }
@@ -10669,7 +10689,7 @@ mod tests {
             assert_eq!(
                 reply["result"].get("control_features"),
                 feetech
-                    .then(|| serde_json::json!({"laser_track": true, "follow": true, "autonomous": false}))
+                    .then(|| serde_json::json!({"laser_track": true, "follow": true, "autonomous": true}))
                     .as_ref(),
                 "raw report, feetech={feetech}"
             );

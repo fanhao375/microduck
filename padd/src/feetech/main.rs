@@ -89,6 +89,14 @@
 //! A pad that was driving and stays gone a second sits the robot down (`sit_toggle`, D-pad down's
 //! default) after a questioning quack, and greets the pad when it comes back — `src/loss.rs`.
 //!
+//! ## The duck on its own
+//!
+//! With `autod` running and the duck on its own switched on (`robot.mode`'s `autonomous`, asked once
+//! a second), a connected pad keeps quiet until somebody touches it, and lets go
+//! `[autonomous] pad_idle_s` after the last touch — official 0.23.2 `padd`'s handoff, in
+//! `src/autonomy.rs`. This process names itself `padd` to `robotd`, which is how `autod` sees the pad
+//! driving.
+//!
 //! For development against a board: `ssh -L /tmp/robotd.sock:/run/robotd.sock duck`, then
 //! point `--socket` at the forwarded path. Pad on your laptop, robot on the bench, no code.
 //! `systemctl stop padd` first, or two processes fight over the sticks. Run that way, `--tap-socket`
@@ -103,6 +111,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use duck_ipc_proto as proto;
 use gilrs::{Axis, Button, Gilrs};
+mod autonomy;
 mod input_settings;
 mod loss;
 mod mapping;
@@ -110,6 +119,7 @@ mod mapping_control;
 mod roller_test;
 mod udp;
 
+use autonomy::{Engage, Takeover};
 use loss::{PadLoss, PadLossAction};
 use udp::PadEdge;
 
@@ -783,6 +793,7 @@ type Configuration = (
     robotd_params::PadBindings,
     robotd_params::PadImuHeadControlParams,
     robotd_params::NetpadParams,
+    robotd_params::AutonomousParams,
 );
 
 /// One validated snapshot before any input device, identity publication or socket is opened.
@@ -803,7 +814,7 @@ fn read_configuration(path: &Path) -> Result<Configuration, String> {
         pad_imu_head_control = imu_head.enabled, pad_imu_head_gain = imu_head.gain,
         "Feetech button bindings"
     );
-    Ok((bindings, imu_head, params.netpad))
+    Ok((bindings, imu_head, params.netpad, params.autonomous))
 }
 
 /// What `padd-feetech` starts on. As the 1104 `padd`: a file that cannot be read or will not
@@ -821,6 +832,7 @@ fn startup_configuration(path: &Path) -> Configuration {
             robotd_params::PadBindings::defaults(robotd_params::PadProfile::Feetech),
             robotd_params::PadImuHeadControlParams::default(),
             robotd_params::NetpadParams::default(),
+            robotd_params::AutonomousParams::default(),
         )
     })
 }
@@ -829,11 +841,13 @@ fn reload_bindings(
     path: &Path,
     bindings: &mut robotd_params::PadBindings,
     imu_head: &mut robotd_params::PadImuHeadControlParams,
+    autonomous: &mut robotd_params::AutonomousParams,
 ) -> bool {
     match read_configuration(path) {
-        Ok((new_bindings, new_imu, _)) => {
+        Ok((new_bindings, new_imu, _, new_autonomous)) => {
             *bindings = new_bindings;
             *imu_head = new_imu;
+            *autonomous = new_autonomous;
             true
         }
         Err(error) => {
@@ -869,7 +883,8 @@ fn main() -> std::process::ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    let (mut bindings, mut imu_head_cfg, netpad) = startup_configuration(&args.config);
+    let (mut bindings, mut imu_head_cfg, netpad, mut autonomous_cfg) =
+        startup_configuration(&args.config);
 
     // After the FT configuration is settled, before the gamepad subsystem: `padd` was the
     // one daemon whose journal could not say which build was running, which came up while chasing
@@ -944,24 +959,42 @@ fn main() -> std::process::ExitCode {
 
     let mut next_id = 1u64;
 
+    // Named, so `robot.state.move.source` says when the pad is the one driving — which is how the
+    // autonomous brain knows to step aside (`docs/design/autonomous.md` §3). Official `padd`'s
+    // name, because `autod` yields to exactly that one. A robot too old to take the name refuses
+    // the hello; that is logged and changes nothing about driving.
+    let hello = proto::Call::Hello(proto::HelloParams {
+        api_version: proto::API_VERSION,
+        client: Some("padd".to_owned()),
+    });
+    if let Err(e) = request(&mut stream, &mut next_id, &hello) {
+        tracing::error!(error = %e, "cannot reach robotd");
+        return std::process::ExitCode::FAILURE;
+    }
+
     // Which robot is this? A roller duck wants the roller stick shaping. Asked once at startup,
     // then kept in step by the D-pad-up switch below — which is this process asking for the
-    // change, so it knows the answer without asking again.
-    let (mut roller, mut roller_spin) =
+    // change, so it knows the answer without asking again. The duck on its own is asked again
+    // once a second (below), as official `padd` does, so an NFC tag or `robotctl autonomous` is
+    // heard within a second.
+    let (mut roller, mut roller_spin, autonomous_on) =
         match request(&mut stream, &mut next_id, &proto::Call::RobotMode) {
             Ok(Some(answer)) => match answer.result_as::<proto::ModeResult>() {
                 Ok(mode) => (
                     mode.mode == "roller",
                     mode.roller_action.as_deref() == Some("spin"),
+                    mode.autonomous,
                 ),
-                Err(_) => (false, false),
+                Err(_) => (false, false, false),
             },
-            Ok(None) => (false, false),
+            Ok(None) => (false, false, false),
             Err(e) => {
                 tracing::error!(error = %e, "cannot read robot mode");
                 return std::process::ExitCode::FAILURE;
             }
         };
+    // With the duck on its own on, whether the pad is the one driving — see `autonomy`.
+    let mut takeover = Takeover::new(autonomous_on, autonomous_cfg.clone());
     tracing::warn!(
         socket = %args.socket.display(),
         hz = args.hz,
@@ -1007,8 +1040,26 @@ fn main() -> std::process::ExitCode {
             let now = config_mtime(&args.config);
             if now != bindings_at {
                 bindings_at = now;
-                if reload_bindings(&args.config, &mut bindings, &mut imu_head_cfg) {
+                if reload_bindings(
+                    &args.config,
+                    &mut bindings,
+                    &mut imu_head_cfg,
+                    &mut autonomous_cfg,
+                ) {
+                    takeover.set_params(autonomous_cfg.clone());
                     tracing::warn!("button bindings reloaded");
+                }
+            }
+            // The duck on its own: while it is on, the pad keeps quiet until touched.
+            match request(&mut stream, &mut next_id, &proto::Call::RobotMode) {
+                Ok(answer) => {
+                    if let Some(on) = autonomy::autonomous_of(answer.as_ref()) {
+                        takeover.set_on(on);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "mode request failed");
+                    return std::process::ExitCode::FAILURE;
                 }
             }
         }
@@ -1034,6 +1085,8 @@ fn main() -> std::process::ExitCode {
                         input.reset();
                         continuous.at = None;
                         driving = false;
+                        // Another pad: silent until touched, like one that came back.
+                        takeover.new_pad();
                     }
                     if let Some(pad) = pad_id.and_then(|id| gilrs.connected_gamepad(id)) {
                         // Before tap.watch: the web device is born neutral and waits for that
@@ -1234,7 +1287,11 @@ fn main() -> std::process::ExitCode {
                     loss::PAD_LOST_SIT
                 );
                 driving = false;
-                pad_loss.lost(tick);
+                // A pad nobody was touching was not holding the robot — the duck's own brain was.
+                // Losing it is no reason to sit the robot down.
+                if takeover.pad_gone() {
+                    pad_loss.lost(tick);
+                }
             }
             // Heard, because whoever lost the pad is looking at the robot, not the journal — but
             // only once the loss has lasted to the sit: a blip is not worth a quack.
@@ -1289,6 +1346,66 @@ fn main() -> std::process::ExitCode {
             driving = true;
             if pad_loss.found() {
                 sound(&mut stream, proto::SoundTag::Greet);
+            }
+        }
+
+        // With the duck on its own on, the pad says nothing until somebody touches it, and lets go
+        // `pad_idle_s` after the last touch (`autonomy`). A press is a touch, so it engages the pad
+        // in the same tick it is mapped below.
+        let touch = {
+            let mapped = matches!(&pad, PadNow::Mapped(..));
+            let stick = |axis: Axis| control_axis(pad.value(axis), args.deadzone, mapped);
+            autonomy::touched(
+                !edges.is_empty(),
+                CONTROL_BUTTONS.iter().any(|b| pad.is_pressed(*b)),
+                [
+                    stick(Axis::LeftStickX),
+                    stick(Axis::LeftStickY),
+                    stick(Axis::RightStickX),
+                    stick(Axis::RightStickY),
+                ],
+                [
+                    pad.trigger(Button::LeftTrigger2),
+                    pad.trigger(Button::RightTrigger2),
+                ],
+                args.deadzone,
+            )
+        };
+        match takeover.tick(touch, tick) {
+            Engage::Drive => {}
+            Engage::LetGo => {
+                // Stop on the pad's word rather than the deadman, and close the beak, as official
+                // `padd`; then the next engagement goes out on its first tick rather than waiting
+                // out a heartbeat. Holds and modes in flight end, as for a pad that went away —
+                // and a body pose this pad latched is released, because the brain cannot know it
+                // is there and would walk the robot leaning. `up` is kept: the robot is still up.
+                let up = input.up;
+                input.reset();
+                input.up = up;
+                let release_pose = std::mem::take(&mut input.pose_reset_pending);
+                continuous.at = None;
+                let mut calls = vec![
+                    proto::Call::RobotMove(proto::MoveParams::default()),
+                    proto::Call::RobotMouth(proto::MouthParams { open: 0.0 }),
+                ];
+                if release_pose {
+                    calls.push(proto::Call::RobotPose(proto::PoseParams {
+                        active: false,
+                        ..Default::default()
+                    }));
+                }
+                for call in calls {
+                    if let Err(e) = notify(&mut stream, &call) {
+                        tracing::error!(error = %e, call = call.method(), "send failed");
+                        return std::process::ExitCode::FAILURE;
+                    }
+                }
+                pace(&mut source, tick, period);
+                continue;
+            }
+            Engage::Silent => {
+                pace(&mut source, tick, period);
+                continue;
             }
         }
 
@@ -1730,17 +1847,22 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
 
-        match &mut source {
-            // The same tick rate as a Bluetooth pad, but every datagram in between is read and
-            // answered as it lands, so the sender's round trip is the network's, not this loop's.
-            Source::Udp(link) => {
-                link.report(Instant::now());
-                link.wait(tick + period, false);
-            }
-            Source::Gilrs(_) => {
-                if let Some(remaining) = period.checked_sub(tick.elapsed()) {
-                    std::thread::sleep(remaining);
-                }
+        pace(&mut source, tick, period);
+    }
+}
+
+/// The rest of a tick with a pad present: the same tick rate as a Bluetooth pad, but on UDP every
+/// datagram in between is read and answered as it lands, so the sender's round trip is the
+/// network's, not this loop's.
+fn pace(source: &mut Source, tick: Instant, period: Duration) {
+    match source {
+        Source::Udp(link) => {
+            link.report(Instant::now());
+            link.wait(tick + period, false);
+        }
+        Source::Gilrs(_) => {
+            if let Some(remaining) = period.checked_sub(tick.elapsed()) {
+                std::thread::sleep(remaining);
             }
         }
     }
@@ -2024,8 +2146,11 @@ mod tests {
         argv.extend(["--tap-socket".into(), dir.path().join("pad.sock").into()]);
         let args = Args::try_parse_from(argv).unwrap();
 
-        let (bindings, imu_head, netpad) =
+        let (bindings, imu_head, netpad, autonomous) =
             read_configuration(&args.config).expect("the card's robotd.toml starts padd-feetech");
+        // The card has no `[autonomous]`: the duck on its own is off, and the pad's idle time
+        // is the official default.
+        assert_eq!(autonomous, robotd_params::AutonomousParams::default());
         assert_eq!(bindings.profile, robotd_params::PadProfile::Feetech);
         for (key, button, skill) in CARD_1104_PAD {
             assert_eq!(bindings.skill(key), Some(skill), "{key}");
@@ -2065,7 +2190,12 @@ mod tests {
         let mut reloaded =
             robotd_params::PadBindings::defaults(robotd_params::PadProfile::Official);
         let mut imu = imu_head;
-        assert!(reload_bindings(&args.config, &mut reloaded, &mut imu));
+        assert!(reload_bindings(
+            &args.config,
+            &mut reloaded,
+            &mut imu,
+            &mut robotd_params::AutonomousParams::default()
+        ));
         assert_eq!(reloaded, bindings);
     }
 
@@ -2083,7 +2213,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("robotd.toml");
         std::fs::write(&path, edited).unwrap();
-        let (bindings, _, _) = read_configuration(&path).unwrap();
+        let (bindings, _, _, _) = read_configuration(&path).unwrap();
         for (key, button, _) in CARD_1104_PAD {
             let expected = format!("card_{key}");
             assert_eq!(bindings.skill(key), Some(expected.as_str()));
@@ -2120,6 +2250,7 @@ mod tests {
             robotd_params::PadBindings::defaults(robotd_params::PadProfile::Feetech),
             robotd_params::PadImuHeadControlParams::default(),
             robotd_params::NetpadParams::default(),
+            robotd_params::AutonomousParams::default(),
         );
         assert!(!defaults.2.enabled, "the fallback never opens the UDP pad");
         assert!(read_configuration(&path).is_err());
@@ -2140,7 +2271,7 @@ mod tests {
             "[bus]\nprotocol = \"feetech\"\n[pad]\nx = \"custom\"\n",
         )
         .unwrap();
-        let (bindings, _, _) = startup_configuration(&path);
+        let (bindings, _, _, _) = startup_configuration(&path);
         assert_eq!(bindings.skill("x"), Some("custom"));
         assert_ne!(bindings, defaults.0);
     }
@@ -2154,7 +2285,7 @@ mod tests {
             "[bus]\nprotocol = \"feetech\"\n[pad]\nx = \"custom\"\n",
         )
         .unwrap();
-        let (mut bindings, mut imu, netpad) = read_configuration(&path).unwrap();
+        let (mut bindings, mut imu, netpad, mut autonomous) = read_configuration(&path).unwrap();
         assert_eq!(netpad.timeout_ms, 250);
         let previous = bindings.clone();
         let mut input = PadInput {
@@ -2166,12 +2297,22 @@ mod tests {
             "[bus]\nprotocol = \"feetech\"\n[pad]\nx = 7\n",
         ] {
             std::fs::write(&path, text).unwrap();
-            assert!(!reload_bindings(&path, &mut bindings, &mut imu));
+            assert!(!reload_bindings(
+                &path,
+                &mut bindings,
+                &mut imu,
+                &mut autonomous
+            ));
             assert_eq!(bindings, previous);
             assert!(!input.buttons.allows(Button::West));
         }
         std::fs::write(&path, "[bus]\nprotocol = \"feetech\"\n[pad]\na = \"\"\nx = \"new\"\ndpad_down = \"sit_toggle\"\n").unwrap();
-        assert!(reload_bindings(&path, &mut bindings, &mut imu));
+        assert!(reload_bindings(
+            &path,
+            &mut bindings,
+            &mut imu,
+            &mut autonomous
+        ));
         assert_eq!(bindings.a, "");
         assert_eq!(bindings.x, "new");
         assert_eq!(bindings.skill("b"), None);
@@ -2263,7 +2404,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("robotd.toml");
         std::fs::write(&path, "[bus]\nprotocol = \"feetech\"\n").unwrap();
-        let (_, imu, _) = read_configuration(&path).unwrap();
+        let (_, imu, _, _) = read_configuration(&path).unwrap();
         assert!(!imu.enabled);
         assert_eq!(imu.gain, 1.0);
         for section in ["imu_head", "pad_imu_head_control"] {
@@ -2272,7 +2413,7 @@ mod tests {
                 format!("[bus]\nprotocol = \"feetech\"\n[{section}]\nenabled = true\ngain = 0.5\n"),
             )
             .unwrap();
-            let (_, imu, _) = read_configuration(&path).unwrap();
+            let (_, imu, _, _) = read_configuration(&path).unwrap();
             assert!(imu.enabled);
             assert_eq!(imu.gain, 0.5);
         }
