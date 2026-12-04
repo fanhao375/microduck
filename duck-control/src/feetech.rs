@@ -5651,7 +5651,7 @@ mod hd1910_transport_tests {
 
     #[test]
     fn native_speed_reaches_policy_with_signed_magnitude_local_directions_and_no_current_claim() {
-        use crate::obs::{ACTION_LEN, Command, Observation};
+        use crate::obs::{Command, Observation};
         let (bus, device) = emulator(false);
         let mut c = calibration();
         let wire: [u16; NUM_JOINTS] = [
@@ -5680,11 +5680,12 @@ mod hd1910_transport_tests {
             assert!(first.currents_ma[i].is_nan());
         }
         let obs = Observation::build(
+            crate::obs::Family::Legacy,
             &first.imu,
             &first.positions,
             &first.velocities,
             &crate::model::DEFAULT_POSITION,
-            &[0.; ACTION_LEN],
+            &[0.; NUM_JOINTS],
             &Command::default(),
         );
         let expected_policy: Vec<_> = expected

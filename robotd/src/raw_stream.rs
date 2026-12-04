@@ -609,6 +609,7 @@ pub(crate) mod tests {
                 theremin: None,
                 chorale: None,
                 laser: None,
+                follow: None,
                 soccer: None,
                 autonomous: false,
                 hearing: None,

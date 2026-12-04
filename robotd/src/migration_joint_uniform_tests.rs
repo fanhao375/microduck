@@ -85,7 +85,7 @@ fn joint_without_profile_keeps_training_baseline_at_every_posture() {
         assert_eq!(c.applied_action_scale(), Some(voltage));
         assert_eq!(c.active_target_filters(), (1.0, 1.0));
         assert!(!c.active_uniform_profile());
-        let offsets = Observation::scatter_action(&c.last_action);
+        let offsets = crate::control::legacy_offsets(&c.last_action);
         for j in 0..NUM_JOINTS {
             assert!((step.targets[j] - home[j] - voltage * offsets[j]).abs() < 1e-9);
         }
@@ -126,7 +126,7 @@ fn joint_uniform_real_onnx_uses_bundled_scale_and_official_filters_in_every_post
         assert!(c.active_uniform_profile());
         assert_eq!(c.applied_action_scale(), Some(voltage));
         assert_eq!(c.active_target_filters(), (0.5, 0.7));
-        let offsets = Observation::scatter_action(&c.last_action);
+        let offsets = crate::control::legacy_offsets(&c.last_action);
         let mut expected = std::array::from_fn(|j| home[j] + voltage * offsets[j]);
         if let Some(before) = previous {
             for j in 0..NUM_JOINTS {
@@ -183,7 +183,7 @@ fn joint_uniform_reload_keeps_raw_memory_and_reset_clears_it() {
         .unwrap();
     assert_eq!(a.targets, b.targets);
     replacement.reset_for_home();
-    assert_eq!(replacement.last_action, [0.0; ACTION_LEN]);
+    assert_eq!(replacement.last_action, [0.0; NUM_JOINTS]);
     assert!(replacement.previous.is_none());
     assert!(replacement.applied_action_scale().is_none());
     let mut fresh = controller(&directory());

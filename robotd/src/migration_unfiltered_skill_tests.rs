@@ -47,12 +47,13 @@ fn legacy_contract_keeps_home_scale_ema_and_raw_action_feedback() {
         },
     );
     c.start_skill(0).unwrap();
-    let mut raw = [0.0; ACTION_LEN];
+    let mut raw = [0.0f32; NUM_JOINTS];
     let mut ema_before = contract.home;
     let mut filtered_before: Option<[f64; NUM_JOINTS]> = None;
     for frame in 0..12 {
         let sample = sensors(&contract.home, frame);
         let obs = Observation::build(
+            duck_control::obs::Family::Legacy,
             &sample.imu,
             &sample.positions,
             &sample.velocities,
@@ -60,12 +61,16 @@ fn legacy_contract_keeps_home_scale_ema_and_raw_action_feedback() {
             &raw,
             &Command::default(),
         );
-        raw = reference.infer(&obs, Net::Skill(0)).unwrap();
+        let action = reference.infer(&obs, Net::Skill(0)).unwrap();
+        raw = action.joints().0;
         let step = c
             .step(&sample, &Command::default(), false, 0.02, 1.1)
             .unwrap();
-        assert_eq!(c.last_action, raw);
-        let offsets = Observation::scatter_action(&raw);
+        assert_eq!(
+            crate::control::legacy_slots(&c.last_action),
+            crate::control::action_slots(&action)
+        );
+        let offsets = Observation::scatter_action(&crate::control::action_slots(&action));
         let ema = std::array::from_fn::<_, NUM_JOINTS, _>(|j| {
             0.25 * ema_before[j] + 0.75 * (contract.home[j] + 0.6 * 0.8 * 1.1 * offsets[j])
         });
@@ -152,7 +157,7 @@ fn sensors(home: &[f64; NUM_JOINTS], i: usize) -> Sensors {
 fn raw_observation(
     s: &Sensors,
     home: &[f64; NUM_JOINTS],
-    previous: &[f32; ACTION_LEN],
+    previous: &[f32; duck_control::obs::ACTION_LEN],
     twist: [f64; 3],
 ) -> Observation {
     let mut data = [0.0; 61];
@@ -171,8 +176,8 @@ fn assert_direct(c: &Controller, actual: &Step, home: &[f64; NUM_JOINTS], voltag
     assert_eq!(c.applied_action_scale(), Some(voltage));
     assert_eq!(c.active_target_filters(), (1.0, 1.0));
     assert!(!c.active_uniform_profile());
-    for (slot, joint) in (0..NUM_JOINTS).filter(|j| *j != MOUTH_INDEX).enumerate() {
-        let expected = home[joint] + voltage * c.last_action[slot] as f64;
+    for joint in (0..NUM_JOINTS).filter(|j| *j != MOUTH_INDEX) {
+        let expected = home[joint] + voltage * c.last_action[joint] as f64;
         assert!(
             (actual.targets[joint] - expected).abs() < 1e-9,
             "joint {joint}"
@@ -191,7 +196,7 @@ fn assert_returns_to_joint_walk(c: &mut Controller, home: &[f64; NUM_JOINTS]) {
     assert_eq!(c.applied_action_scale(), Some(1.1));
     assert_eq!(c.active_target_filters(), (0.5, 0.7));
     assert!(c.active_uniform_profile());
-    let offsets = Observation::scatter_action(&c.last_action);
+    let offsets = crate::control::legacy_offsets(&c.last_action);
     for j in 0..NUM_JOINTS {
         let alpha = if HEAD_JOINTS.contains(&j) {
             0.5
@@ -217,7 +222,7 @@ fn new_roulade_original_onnx_uses_direct_targets_raw_feedback_and_existing_windo
     let home = c.policy.contract(Net::Skill(0)).unwrap().home;
     c.step(&sensors(&home, 0), &Command::default(), false, 0.02, 1.0)
         .unwrap();
-    let mut previous = c.last_action;
+    let mut previous = crate::control::legacy_slots(&c.last_action);
     c.start_skill(0).unwrap();
     for i in 0..50 {
         let sample = sensors(&home, i);
@@ -234,6 +239,7 @@ fn new_roulade_original_onnx_uses_direct_targets_raw_feedback_and_existing_windo
                 &Command {
                     twist: [0.9, -0.4, 0.3],
                     head: [0.3; 4],
+                    mouth: Command::default().mouth,
                     body: duck_control::obs::BodyPose {
                         z: 0.05,
                         roll: 0.1,
@@ -248,11 +254,12 @@ fn new_roulade_original_onnx_uses_direct_targets_raw_feedback_and_existing_windo
         assert_eq!(step.label, "roulade");
         assert_eq!(c.active_model().unwrap().sha256, ROLL_SHA);
         assert_eq!(
-            c.last_action, expected_raw,
+            crate::control::legacy_slots(&c.last_action),
+            crate::control::action_slots(&expected_raw),
             "raw encoder observation and previous output at frame {i}"
         );
         assert_direct(&c, &step, &home, voltage);
-        previous = expected_raw;
+        previous = crate::control::action_slots(&expected_raw);
     }
     assert_returns_to_joint_walk(&mut c, &home);
 }
@@ -266,7 +273,7 @@ fn new_backlash_pick_original_onnx_keeps_phase_cutoff_and_encoder_observation() 
     let home = c.policy.contract(Net::GroundPick).unwrap().home;
     c.step(&sensors(&home, 0), &Command::default(), false, 0.02, 1.0)
         .unwrap();
-    let mut previous = c.last_action;
+    let mut previous = crate::control::legacy_slots(&c.last_action);
     let mut phase: f64 = 0.0;
     c.start_ground_pick().unwrap();
     for i in 0..140 {
@@ -285,6 +292,7 @@ fn new_backlash_pick_original_onnx_keeps_phase_cutoff_and_encoder_observation() 
                 &Command {
                     twist: [0.8, 0.3, -0.2],
                     head: [-0.2; 4],
+                    mouth: Command::default().mouth,
                     body: duck_control::obs::BodyPose {
                         z: 0.03,
                         roll: -0.1,
@@ -299,11 +307,12 @@ fn new_backlash_pick_original_onnx_keeps_phase_cutoff_and_encoder_observation() 
         assert_eq!(step.label, "ground_pick");
         assert_eq!(c.active_model().unwrap().sha256, PICK_SHA);
         assert_eq!(
-            c.last_action, expected_raw,
+            crate::control::legacy_slots(&c.last_action),
+            crate::control::action_slots(&expected_raw),
             "phase/encoder/raw action mapping at frame {i}"
         );
         assert_direct(&c, &step, &home, voltage);
-        previous = expected_raw;
+        previous = crate::control::action_slots(&expected_raw);
         phase += 0.02 / 4.0;
     }
     assert!(c.ground_pick.is_none());
@@ -331,7 +340,7 @@ fn new_roulade_still_chains_from_held_pad_requests_and_home_cancels() {
     c.start_skill(0).unwrap();
     c.reset_for_home();
     assert!(!c.busy());
-    assert_eq!(c.last_action, [0.0; ACTION_LEN]);
+    assert_eq!(c.last_action, [0.0; NUM_JOINTS]);
     assert!(c.previous.is_none());
     let step = c
         .step(&sensors(&home, 0), &Command::default(), false, 0.02, 1.0)

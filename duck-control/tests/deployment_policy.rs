@@ -1,6 +1,6 @@
 //! Real exported weights; execute explicitly in a fresh process with ORT_DYLIB_PATH set.
 use duck_control::imu::ImuData;
-use duck_control::obs::{ACTION_LEN, Command, Observation};
+use duck_control::obs::{ACTION_LEN, Command, Family, Observation};
 use duck_control::policy::{Net, Policy, PolicyPaths, validate_and_warm};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -62,9 +62,12 @@ fn exported_walk_identity_contract_and_finite_inference() {
     );
     assert!(identity.runtime_execution_profile.is_some());
     assert!(policy.loaded_model(Net::Stand).is_none());
-    let mut last = [0.0; ACTION_LEN];
+    // Official 0.23: the previous action is fed back in joint order, all 15; the legacy layout
+    // leaves the mouth's out, exactly as the 14-wide policy order did.
+    let mut last = [0.0f32; duck_control::model::NUM_JOINTS];
     for _ in 0..12 {
         let mut obs = Observation::build(
+            Family::Legacy,
             &ImuData::default(),
             &contract.home,
             &[0.0; 15],
@@ -75,10 +78,15 @@ fn exported_walk_identity_contract_and_finite_inference() {
         if contract.body_padding {
             obs = obs.with_body_padding();
         }
-        last = policy
+        let action = policy
             .infer(&obs, Net::Walk)
             .expect("real inference must produce valid actions");
-        assert!(last.iter().all(|a| a.is_finite()));
+        assert_eq!(action.family(), Family::Legacy);
+        assert_eq!(action.as_slice().len(), ACTION_LEN);
+        assert!(action.as_slice().iter().all(|a| a.is_finite()));
+        let (joints, drives_mouth) = action.joints();
+        assert!(!drives_mouth, "a legacy walk never drives the mouth");
+        last = joints;
     }
 }
 
@@ -103,11 +111,12 @@ fn contract_free_copy_retains_legacy_inference() {
     assert!(policy.contract(Net::Walk).is_none());
     assert!(policy.loaded_model(Net::Walk).unwrap().task.is_none());
     let obs = Observation::build(
+        Family::Legacy,
         &ImuData::default(),
         &duck_control::model::DEFAULT_POSITION,
         &[0.0; 15],
         &duck_control::model::DEFAULT_POSITION,
-        &[0.0; ACTION_LEN],
+        &[0.0; 15],
         &Command::default(),
     );
     for _ in 0..3 {
@@ -115,6 +124,7 @@ fn contract_free_copy_retains_legacy_inference() {
             policy
                 .infer(&obs, Net::Walk)
                 .unwrap()
+                .as_slice()
                 .iter()
                 .all(|a| a.is_finite())
         );

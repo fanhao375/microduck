@@ -302,7 +302,8 @@ async fn start_home_ends_the_seat_even_when_reads_are_paused() {
         .result_as()
         .unwrap();
         assert!(sit.accepted);
-        until(|| state.sitting.load(Ordering::Relaxed)).await;
+        until(|| crate::control::Seat::from_u8(state.seat.load(Ordering::Relaxed)).is_sitting())
+            .await;
         if pause_reads {
             dropping.store(true, Ordering::Relaxed);
             until(|| state.consecutive_errors.load(Ordering::Relaxed) > COAST_TICKS).await;
@@ -312,7 +313,8 @@ async fn start_home_ends_the_seat_even_when_reads_are_paused() {
         let off_tick = state.ticks.load(Ordering::Relaxed);
         until(|| state.ticks.load(Ordering::Relaxed) > off_tick + 3).await;
         assert!(
-            !state.sitting.load(Ordering::Relaxed),
+            crate::control::Seat::from_u8(state.seat.load(Ordering::Relaxed))
+                == crate::control::Seat::Up,
             "HOME left the seat latched; next Start would sit again"
         );
         dropping.store(false, Ordering::Relaxed);
@@ -332,7 +334,10 @@ async fn start_home_ends_the_seat_even_when_reads_are_paused() {
         })
     })
     .await;
-    assert!(!state.sitting.load(Ordering::Relaxed));
+    assert_eq!(
+        crate::control::Seat::from_u8(state.seat.load(Ordering::Relaxed)),
+        crate::control::Seat::Up
+    );
     state.shutdown.store(true, Ordering::Relaxed);
     task.await.unwrap();
     assert_eq!(
