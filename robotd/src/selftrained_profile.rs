@@ -64,19 +64,19 @@ impl Context {
         Ok(u16::from(contract.firmware_p))
     }
 
-    pub fn accept(&mut self, policy: &Policy, cfg: &ResolvedPolicy) -> Result<u16, String> {
+    pub fn accept(&mut self, policy: &Policy, _cfg: &ResolvedPolicy) -> Result<u16, String> {
         // Official defaults must never fill an unconfigured Feetech slot, even when those
         // defaults are valid ONNX files. Contracts here belong to retained model snapshots.
-        let nets = [Net::Walk, Net::Stand, Net::SitStand, Net::GroundPick]
-            .into_iter()
-            .chain(
-                (0..cfg
-                    .skills
-                    .iter()
-                    .filter(|skill| skill.resolved_path().is_some())
-                    .count())
-                    .map(Net::Skill),
-            );
+        //
+        // Replica: only the fixed slots need one. A `[[policy.skill]]` model without a retained
+        // contract (the ones Studio's actions page installs: an ONNX alone, its notes kept in a
+        // subdirectory) used to fail this check and take the whole set down — walk included —
+        // on every start, reload and mode switch. It now loads and runs as it always did on the
+        // 0.15.1 line: about the built-in home, at its own `params.action_scale`, under the
+        // global target filters and the walk contract's firmware P. A contract-less skill can
+        // only be *started* while the deployment HOME is that built-in home
+        // (`Controller::start_skill`); otherwise that one skill is refused, never the set.
+        let nets = [Net::Walk, Net::Stand, Net::SitStand, Net::GroundPick];
         for net in nets {
             if let Some(model) = policy.loaded_model(net)
                 && policy.contract(net).is_none()
@@ -133,6 +133,110 @@ mod tests {
         changed.firmware_p += 1;
         assert!(context.accept_contract(&changed).is_err());
         assert!(context.accept_contract(&contract).is_ok());
+    }
+
+    /// The official walk's export, copied with its sidecars, so it loads with a retained contract.
+    fn contracted_walk(dir: &std::path::Path) -> std::path::PathBuf {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for name in [
+            "policy.onnx",
+            "manifest.json",
+            "deployment-contract.json",
+            "deployment-runtime.json",
+            "deployment-execution.json",
+        ] {
+            std::fs::copy(root.join("policies/walk").join(name), dir.join(name)).unwrap();
+        }
+        dir.join("policy.onnx")
+    }
+
+    /// A Studio action as the card has it: the ONNX alone, its notes in a subdirectory.
+    fn studio_action(dir: &std::path::Path) -> std::path::PathBuf {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        std::fs::create_dir_all(dir.join("extras")).unwrap();
+        std::fs::write(
+            dir.join("extras/skill.toml"),
+            b"[[policy.skill]]\nname = \"crouch\"\n",
+        )
+        .unwrap();
+        std::fs::copy(
+            root.join("duck-control/tests/fixtures/feedforward.onnx"),
+            dir.join("policy.onnx"),
+        )
+        .unwrap();
+        dir.join("policy.onnx")
+    }
+
+    /// Replica control.63 (2026-12-05): a `[[policy.skill]]` model with no contract
+    /// beside it — Studio's crouch / idle_chest, the hop and handstand actions — must not take
+    /// the policy set down. The fixed slots still need theirs.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_contractless_skill_loads_but_a_contractless_fixed_slot_does_not() {
+        let walk_dir = tempfile::tempdir().unwrap();
+        let action_dir = tempfile::tempdir().unwrap();
+        let walk = contracted_walk(walk_dir.path());
+        let action = studio_action(action_dir.path());
+        let mut params = Params::default();
+        // Only the action: the official built-ins resolve to files this host does not have.
+        for slot in [
+            &mut params.policy.roulade,
+            &mut params.policy.kick_left,
+            &mut params.policy.kick_right,
+        ] {
+            *slot = Some("none".into());
+        }
+        params.policy.skills = vec![robotd_params::SkillDef {
+            name: "crouch".into(),
+            path: Some(action.clone()),
+            duration: 3.0,
+            command: [1.0, 0.0, 0.0],
+            unwind_s: 1.5,
+            ..Default::default()
+        }];
+        let cfg = params.policy.resolved();
+        let skills: Vec<_> = cfg
+            .skills
+            .iter()
+            .filter_map(|s| s.resolved_path())
+            .collect();
+        assert!(
+            skills.contains(&action),
+            "the action is one of the loaded skills"
+        );
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: walk.clone(),
+                skills: skills.clone(),
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let index = skills.iter().position(|p| p == &action).unwrap();
+        assert!(policy.contract(Net::Skill(index)).is_none());
+        let expected = policy.contract(Net::Walk).unwrap().firmware_p;
+        assert_eq!(
+            Context::new(false).accept(&policy, &cfg).unwrap(),
+            u16::from(expected),
+            "a contract-less skill is accepted; the walk contract still sets the gain"
+        );
+        // The same contract-less file in a fixed slot is still refused.
+        let fixed = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk,
+                sitstand: Some(action),
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        assert!(
+            Context::new(false)
+                .accept(&fixed, &cfg)
+                .unwrap_err()
+                .contains("retained deployment contract")
+        );
     }
 
     #[test]

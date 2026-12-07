@@ -291,6 +291,9 @@ pub struct Params {
     pub map: MapParams,
     pub chorale: ChoraleParams,
     pub idle: IdleParams,
+    /// Replica (control.66): the head camera's software auto-exposure ceilings, which
+    /// `mediad` re-reads live — see [`CameraAeParams`].
+    pub camera_ae: CameraAeParams,
     pub media: MediaParams,
     ///
     /// `[detect]` until 2026-09: in `robotctl configure` that read as "detect what?", one line
@@ -334,6 +337,11 @@ pub struct Params {
     /// file.
     #[serde(skip)]
     pub user_layer_rejected: Option<String>,
+    /// `robotd` leaves the speaker mixer alone at startup — not a key in any file. False the
+    /// official way (it writes `[audio] volume`); on Feetech (replica control.66) true unless the
+    /// file sets `[audio] volume` itself ([`Params::parse`]).
+    #[serde(skip)]
+    pub audio_volume_left_alone: bool,
 }
 
 /// The pad's walking speed limits: what full stick deflection asks for, per axis and per
@@ -1154,6 +1162,49 @@ impl Params {
 /// walked into the room would be doing motion nobody asked for, in someone's living room, and two
 /// people's ducks in a café have no business pairing up. Off also means *invisible* rather than
 /// visibly declining — a duck that has not opted in puts nothing on the air at all.
+/// `[camera_ae]` — replica (control.66): how far `mediad`'s software auto-exposure may go
+/// in a dark room. Studio's 摄像头 page writes it; `mediad` re-reads it within a second.
+///
+/// duck-3369 in ordinary home light (2026-12-05): mean luma 31–36 against the setpoint of 90 for a
+/// whole laser session, every control at its ceiling — shutter 1200 lines, analogue 11x, digital
+/// 16x. The IMX219's pinned 1080p30 mode is 1766 lines a frame, and the driver stretches the frame
+/// (drops the frame rate) only past that, so the shutter has room to ~1760 lines at 30 fps.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CameraAeParams {
+    /// The longest shutter the loop may ask for, in sensor lines. Absent: the sensor's own default
+    /// (IMX219 1700 in replica builds, 1200 officially). Clamped by `mediad` to what the sensor's
+    /// mode holds at full frame rate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_exposure_lines: Option<u32>,
+    /// ISP digital gain ceiling, in multiples of 1x — the noisiest way to brighten a picture.
+    pub max_digital_gain: f64,
+}
+
+impl Default for CameraAeParams {
+    fn default() -> Self {
+        Self {
+            max_exposure_lines: None,
+            max_digital_gain: 16.0,
+        }
+    }
+}
+
+impl CameraAeParams {
+    fn invalid(&self) -> Option<(&'static str, &'static str)> {
+        if self
+            .max_exposure_lines
+            .is_some_and(|l| !(100..=5000).contains(&l))
+        {
+            return Some(("max_exposure_lines", "must be between 100 and 5000 lines"));
+        }
+        if !self.max_digital_gain.is_finite() || !(1.0..=64.0).contains(&self.max_digital_gain) {
+            return Some(("max_digital_gain", "must be between 1 and 64"));
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ChoraleParams {
@@ -1448,6 +1499,20 @@ pub struct LaserParams {
     pub min_red: f64,
     /// How much redder (median V) the halo must be than the ring beyond it.
     pub min_contrast: u8,
+    /// Replica (control.66): `"red"` (the default), `"green"` or `"any"` — which laser
+    /// pointer is followed. Studio's 玩法 page writes it; live like every key here. `min_red` is the
+    /// share of the halo in the chosen colour either way.
+    pub color: duck_ipc_proto::LaserColor,
+    /// Replica (control.66): luma a green dot's core must reach (a green laser does not clip luma
+    /// the way a red one does).
+    pub green_core_y: u8,
+    /// Replica (control.66): V (Cr) a halo pixel must stay at or under to count as green.
+    pub green_v_max: u8,
+    /// Replica (control.66): U (Cb) a halo pixel must stay at or under to count as green.
+    pub green_u_max: u8,
+    /// Replica (control.66): how much more green — median (U − V) — the halo must be than the
+    /// ring beyond it.
+    pub green_min_contrast: u8,
     /// Looks per second while nothing is in sight.
     pub search_hz: f64,
     /// Looks per second while following a dot.
@@ -1490,6 +1555,11 @@ impl Default for LaserParams {
             u_max: detect.u_max,
             min_red: detect.min_red,
             min_contrast: detect.min_contrast,
+            color: detect.color,
+            green_core_y: detect.green_core_y,
+            green_v_max: detect.green_v_max,
+            green_u_max: detect.green_u_max,
+            green_min_contrast: detect.green_min_contrast,
             search_hz: detect.search_hz,
             track_hz: detect.track_hz,
             head: true,
@@ -1519,6 +1589,11 @@ impl LaserParams {
             min_contrast: self.min_contrast,
             search_hz: self.search_hz,
             track_hz: self.track_hz,
+            color: self.color,
+            green_core_y: self.green_core_y,
+            green_v_max: self.green_v_max,
+            green_u_max: self.green_u_max,
+            green_min_contrast: self.green_min_contrast,
         }
     }
 
@@ -2527,6 +2602,15 @@ pub struct SkillOverrides {
     /// Multiplier on the running gain, so a move can be softer or stiffer than the gait.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gain_ratio: Option<f64>,
+
+    /// Replica (control.66): the Feetech servo P this skill runs at, written to every
+    /// joint's RAM P (HD1910 register 50) when the skill starts and the walk contract's P written
+    /// back when it ends, is stopped, falls, loses torque or `robotd` stops — see
+    /// `duck_control::hd1910::State::set_skill_p`. An absolute firmware P, 1..=32, the range a
+    /// deployment contract's `kp_fw` is accepted in. Absent: the walk contract's P, as before.
+    /// The Dynamixel backend ignores it (its gains go through `gain_ratio`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feetech_p: Option<u8>,
 }
 
 impl SkillDef {
@@ -3900,6 +3984,13 @@ pub enum ParamsError {
         key: &'static str,
         reason: &'static str,
     },
+    /// Replica (control.66): `[camera_ae]`.
+    #[error("{path}: camera_ae.{key} {reason}")]
+    CameraAe {
+        path: String,
+        key: &'static str,
+        reason: &'static str,
+    },
     #[error(
         "{path}: pickup.resume_threshold ({resume}) must be below pickup.pause_threshold \
          ({pause}), and both between 0 and 1 — they are a hysteresis band on a probability"
@@ -3927,11 +4018,34 @@ pub const BITRATE_MAX: u32 = 20_000_000;
 #[derive(Deserialize)]
 struct StartupKeys {
     netpad: Option<NetpadKeys>,
+    laser: Option<LaserKeys>,
+    idle: Option<EnabledKey>,
+    pickup: Option<EnabledKey>,
+    audio: Option<AudioKeys>,
+}
+
+/// `enabled`, present or not — the replica Feetech default for a section that is absent from the
+/// file is decided by whether the person wrote it, not by its serde default.
+#[derive(Deserialize)]
+struct EnabledKey {
+    enabled: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct AudioKeys {
+    volume: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
 struct NetpadKeys {
     timeout_ms: Option<serde::de::IgnoredAny>,
+}
+
+/// `[laser]` keys whose replica Feetech default differs from the official one.
+#[derive(Deserialize)]
+struct LaserKeys {
+    search_hz: Option<serde::de::IgnoredAny>,
+    stop_m: Option<serde::de::IgnoredAny>,
 }
 
 impl Params {
@@ -4113,6 +4227,34 @@ impl Params {
                 // Only absent raw keys inherit the FT default; explicit values reach validation.
                 params.netpad.timeout_ms = PadProfile::Feetech.default_netpad_timeout_ms();
             }
+            // Replica (control.66): what the duck does on its own that the 0.15.1-based
+            // control.49 never did is off unless the file says otherwise. Only an *absent* key
+            // takes the Feetech default, so "off" needs no edit of the card's robotd.toml and
+            // anything written explicitly — by Studio's 玩法 page or by hand — is what runs.
+            if keys.idle.and_then(|idle| idle.enabled).is_none() {
+                // Official: absent = on while walking. The head glances, the neck leans, the beak
+                // opens and yawns and the body breathes, 2 s after the robot is left still.
+                params.idle.enabled = Some(false);
+            }
+            if keys.pickup.and_then(|pickup| pickup.enabled).is_none() {
+                // Official: on. Pauses the policy while a classifier says the robot is held; the
+                // Feetech card ships no model, so this only removes a startup warning today.
+                params.pickup.enabled = false;
+            }
+            // Official: robotd writes `[audio] volume` (default 100 %) to the mixer at every start.
+            // control.49 never touched the mixer; keep the board's level unless a volume was set.
+            params.audio_volume_left_alone = keys.audio.and_then(|audio| audio.volume).is_none();
+            // Replica (control.66), duck-3369 laser session 2026-12-05: the dot was only
+            // picked up 0.23–0.40 m ahead and re-acquired slowly at 1 look a second; the robot parked
+            // at 0.23–0.25 m. Searching at 5 looks a second (each look measured at a few ms on the
+            // board) and stopping at 0.12 m. Only absent keys; Studio's 玩法 page writes the rest.
+            let laser = keys.laser.as_ref();
+            if laser.and_then(|l| l.search_hz.as_ref()).is_none() {
+                params.laser.search_hz = 5.0;
+            }
+            if laser.and_then(|l| l.stop_m.as_ref()).is_none() {
+                params.laser.stop_m = 0.12;
+            }
         }
         Ok((params, ignored))
     }
@@ -4209,6 +4351,26 @@ impl Params {
                     reason: "must be finite and nonnegative (0 is no limit)",
                 });
             }
+        }
+        if self
+            .policy
+            .skills
+            .iter()
+            .filter_map(|skill| skill.params.feetech_p)
+            .any(|p| !(1..=32).contains(&p))
+        {
+            return Err(ParamsError::Policy {
+                path: path.display().to_string(),
+                key: "skill.params.feetech_p",
+                reason: "must be a Feetech firmware P from 1 to 32",
+            });
+        }
+        if let Some((key, reason)) = self.camera_ae.invalid() {
+            return Err(ParamsError::CameraAe {
+                path: path.display().to_string(),
+                key,
+                reason,
+            });
         }
         if let Some((key, reason)) = self.idle.invalid() {
             return Err(ParamsError::Idle {
@@ -4388,7 +4550,7 @@ const SKILL_KEYS: &[&str] = &[
     "entry_pose",
     "params",
 ];
-const SKILL_PARAMS_KEYS: &[&str] = &["action_scale", "gain_ratio"];
+const SKILL_PARAMS_KEYS: &[&str] = &["action_scale", "gain_ratio", "feetech_p"];
 
 /// [`prune_fields`] for the skill table, which the registry knows only as one entry.
 ///
@@ -5092,6 +5254,7 @@ mod tests {
             params: SkillOverrides {
                 action_scale: Some(1.0),
                 gain_ratio: Some(1.0),
+                feetech_p: Some(16),
             },
         };
         let table = toml::Table::try_from(&full).expect("serialises");
@@ -6830,5 +6993,158 @@ mod qinmo_profile_tests {
             assert!(params.validate(Path::new("test.toml")).is_err());
         }
         assert!(toml::from_str::<Params>("[bus]\nimu_profile='guess'\n").is_err());
+    }
+}
+
+/// Replica (control.66): laser search rate / stop distance on Feetech, and `[camera_ae]`.
+#[cfg(test)]
+mod replica_laser_camera_tests {
+    use super::*;
+
+    #[test]
+    fn feetech_laser_searches_faster_and_stops_closer_unless_written() {
+        let (p, _) = Params::parse(
+            "[bus]
+protocol='feetech'
+",
+        )
+        .unwrap();
+        assert_eq!((p.laser.search_hz, p.laser.stop_m), (5.0, 0.12));
+        assert_eq!(p.laser.detect().search_hz, 5.0);
+        let (p, _) = Params::parse(
+            "[bus]
+protocol='feetech'
+[laser]
+search_hz=1.0
+stop_m=0.3
+",
+        )
+        .unwrap();
+        assert_eq!((p.laser.search_hz, p.laser.stop_m), (1.0, 0.3));
+        // A [laser] section that only sets the colour keeps the Feetech defaults for the rest.
+        let (p, _) = Params::parse(
+            "[bus]
+protocol='feetech'
+[laser]
+color='green'
+",
+        )
+        .unwrap();
+        assert_eq!((p.laser.search_hz, p.laser.stop_m), (5.0, 0.12));
+        assert_eq!(p.laser.color, duck_ipc_proto::LaserColor::Green);
+        let (p, _) = Params::parse(
+            "[bus]
+protocol='dynamixel'
+",
+        )
+        .unwrap();
+        assert_eq!(
+            (p.laser.search_hz, p.laser.stop_m),
+            (1.0, 0.25),
+            "official unchanged"
+        );
+    }
+
+    #[test]
+    fn camera_ae_reads_validates_and_defaults() {
+        let (p, _) = Params::parse("").unwrap();
+        assert_eq!(p.camera_ae, CameraAeParams::default());
+        assert_eq!(
+            (p.camera_ae.max_exposure_lines, p.camera_ae.max_digital_gain),
+            (None, 16.0)
+        );
+        let (p, _) = Params::parse(
+            "[camera_ae]
+max_exposure_lines=1500
+max_digital_gain=8.0
+",
+        )
+        .unwrap();
+        assert_eq!(
+            (p.camera_ae.max_exposure_lines, p.camera_ae.max_digital_gain),
+            (Some(1500), 8.0)
+        );
+        for bad in [
+            "max_exposure_lines=50",
+            "max_digital_gain=0.5",
+            "max_digital_gain=100.0",
+        ] {
+            let text = format!(
+                "[camera_ae]
+{bad}
+"
+            );
+            let (p, _) = Params::parse(&text).unwrap();
+            assert!(p.camera_ae.invalid().is_some(), "{bad}");
+        }
+    }
+}
+
+/// Replica (control.66): the duck's own 0.23.2 habits default off on Feetech, only for
+/// keys the file leaves out, and a skill may carry its own Feetech P.
+#[cfg(test)]
+mod replica_quiet_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn feetech_absent_keys_are_off_and_written_ones_are_kept() {
+        let (p, _) = Params::parse("[bus]\nprotocol='feetech'\n").unwrap();
+        assert_eq!(p.idle.enabled, Some(false));
+        assert!(!p.idle.enabled_in(Mode::Walk));
+        assert!(!p.pickup.enabled);
+        assert!(p.audio_volume_left_alone);
+        assert!(p.audio.greet, "greet stays: control.49 played it too");
+
+        let (p, _) = Params::parse(
+            "[bus]\nprotocol='feetech'\n[idle]\nenabled=true\nafter_s=5.0\n[pickup]\nenabled=true\n\
+             [audio]\nvolume=70\n",
+        )
+        .unwrap();
+        assert!(p.idle.enabled_in(Mode::Walk));
+        assert_eq!(p.idle.after_s, 5.0);
+        assert!(p.pickup.enabled);
+        assert!(!p.audio_volume_left_alone);
+        assert_eq!(p.audio.volume, 70);
+
+        // An [idle] section that only tunes still leaves the switch off.
+        let (p, _) = Params::parse("[bus]\nprotocol='feetech'\n[idle]\nafter_s=5.0\n").unwrap();
+        assert_eq!(p.idle.enabled, Some(false));
+    }
+
+    #[test]
+    fn the_official_backend_is_unchanged() {
+        let (p, _) = Params::parse("[bus]\nprotocol='dynamixel'\n").unwrap();
+        assert_eq!(p.idle.enabled, None);
+        assert!(p.idle.enabled_in(Mode::Walk));
+        assert!(p.pickup.enabled);
+        assert!(!p.audio_volume_left_alone);
+        assert!(!Params::default().audio_volume_left_alone);
+    }
+
+    #[test]
+    fn skill_feetech_p_parses_validates_and_is_written_by_the_editor() {
+        let text = "[bus]\nprotocol='feetech'\n[[policy.skill]]\nname='handstand'\n\
+                    path='/x.onnx'\nduration=30.0\n[policy.skill.params]\nfeetech_p=16\n";
+        let (p, ignored) = Params::parse(text).unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(p.policy.skills[0].params.feetech_p, Some(16));
+        assert!(p.validate(Path::new("t.toml")).is_ok());
+        for bad in ["0", "33"] {
+            let (p, _) =
+                Params::parse(&text.replace("feetech_p=16", &format!("feetech_p={bad}"))).unwrap();
+            assert!(p.validate(Path::new("t.toml")).is_err(), "{bad}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        std::fs::write(&path, "[bus]\nprotocol = 'feetech'\n").unwrap();
+        let mut skill = p.policy.skills[0].clone();
+        crate::edit::set_skill(&path, &skill).unwrap();
+        let back = Params::load(&path, true).unwrap();
+        assert_eq!(back.policy.skills[0].params.feetech_p, Some(16));
+        skill.params.feetech_p = None;
+        crate::edit::set_skill(&path, &skill).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("feetech_p"), "{text}");
     }
 }

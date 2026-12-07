@@ -124,6 +124,17 @@ fn skill_tuning(
     (scale, (tuning.gain as f64 * ratio).round() as u16)
 }
 
+/// Whether a contract-less skill must be refused on a robot whose deployment HOME is `home`.
+fn contractless_home_blocked(home: &[f64; NUM_JOINTS]) -> Option<&'static str> {
+    let differs = home
+        .iter()
+        .zip(DEFAULT_POSITION.iter())
+        .any(|(a, b)| (a - b).abs() > 1e-6);
+    differs.then_some(
+        "this skill has no deployment contract and this robot's deployment HOME is not the          built-in home it would run about",
+    )
+}
+
 /// Joint indices the head low-pass covers: neck_pitch, head_pitch, head_yaw, head_roll.
 const HEAD_JOINTS: std::ops::Range<usize> = 5..9;
 
@@ -419,6 +430,19 @@ impl Controller {
         })
     }
 
+    /// Replica (control.66): the skill that drove on the last step, by name, with its
+    /// `feetech_p` — `None` when the network was not a skill.
+    pub fn driving_skill(&self) -> Option<(&str, Option<u8>)> {
+        match self.last_net? {
+            Net::Skill(index) => self
+                .skills
+                .skills
+                .get(index)
+                .map(|d| (d.name.as_str(), d.params.feetech_p)),
+            _ => None,
+        }
+    }
+
     /// Pick up where `from` left off.
     ///
     /// For a controller built to replace one whose driving network it has *not* changed — a new
@@ -611,6 +635,9 @@ impl Controller {
             return Err("no such skill on this robot");
         };
         let (duration, chains, entry) = (def.duration, def.chain, def.entry_pose);
+        if let Some(reason) = self.contractless_skill_blocked(index) {
+            return Err(reason);
+        }
 
         if let Some(active) = &mut self.active
             && active.index == index
@@ -629,6 +656,21 @@ impl Controller {
             chain: 0.0,
         });
         Ok(true)
+    }
+
+    /// Replica: a skill model with no deployment contract of its own runs about the built-in
+    /// home ([`DEFAULT_POSITION`], the same rule as on the 0.15.1 line). That is only the
+    /// robot's pose while the deployment HOME installed from the walk contract is that home;
+    /// on a robot whose HOME differs the skill would start from a pose it was never told about,
+    /// so it alone is refused. Skills with a contract, and robots without a Feetech deployment
+    /// (where no HOME is installed and [`duck_control::deployment::home`] is the built-in one),
+    /// are unaffected.
+    fn contractless_skill_blocked(&self, index: usize) -> Option<&'static str> {
+        let net = Net::Skill(index);
+        if self.policy.loaded_model(net).is_none() || self.policy.contract(net).is_some() {
+            return None;
+        }
+        contractless_home_blocked(&duck_control::deployment::home())
     }
 
     /// Sit if standing, stand if sitting. Refused while any other move runs, mid-rise as the
@@ -1118,6 +1160,176 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_contractless_skill_is_refused_only_when_the_deployment_home_is_not_the_built_in_one() {
+        assert_eq!(contractless_home_blocked(&DEFAULT_POSITION), None);
+        let mut moved = DEFAULT_POSITION;
+        moved[3] += 0.01;
+        assert!(contractless_home_blocked(&moved).is_some());
+        let mut rounding = DEFAULT_POSITION;
+        rounding[3] += 1e-9;
+        assert_eq!(contractless_home_blocked(&rounding), None);
+    }
+
+    /// Replica (control.66): the skill's own Feetech P is reported for exactly as long as the
+    /// skill drives, its unwind included, and not once the walk has the robot back.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn the_driving_skill_reports_its_feetech_p_through_the_unwind_only() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let walk_dir = tempfile::tempdir().unwrap();
+        for name in [
+            "policy.onnx",
+            "manifest.json",
+            "deployment-contract.json",
+            "deployment-runtime.json",
+            "deployment-execution.json",
+        ] {
+            std::fs::copy(
+                root.join("policies/walk").join(name),
+                walk_dir.path().join(name),
+            )
+            .unwrap();
+        }
+        let skill = root.join("duck-control/tests/fixtures/feedforward.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: walk_dir.path().join("policy.onnx"),
+                skills: vec![skill],
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let def = robotd_params::SkillDef {
+            name: "handstand".into(),
+            duration: 0.04,
+            unwind_s: 0.02,
+            params: robotd_params::SkillOverrides {
+                action_scale: Some(1.0),
+                gain_ratio: None,
+                feetech_p: Some(16),
+            },
+            ..Default::default()
+        };
+        let mut c = Controller::new(
+            policy,
+            Tuning::default(),
+            SkillTuning {
+                skills: vec![def],
+                ..SkillTuning::default()
+            },
+        );
+        let sensors = duck_control::Sensors::default();
+        let command = Command::default();
+        c.step(&sensors, &command, false, 0.02, 1.0).unwrap();
+        assert_eq!(c.driving_skill(), None, "walking");
+        assert_eq!(c.start_skill(0), Ok(true));
+        let mut seen = vec![];
+        for _ in 0..8 {
+            let label = c
+                .step(&sensors, &command, false, 0.02, 1.0)
+                .unwrap()
+                .label
+                .into_owned();
+            seen.push((label, c.driving_skill().map(|(n, p)| (n.to_owned(), p))));
+        }
+        let skill = Some(("handstand".to_owned(), Some(16)));
+        assert!(
+            seen.iter().any(|(l, d)| l == "handstand" && *d == skill),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|(l, d)| l == "handstand:unwind" && *d == skill),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().all(|(l, d)| (l == "walk") == d.is_none()),
+            "{seen:?}"
+        );
+        assert_eq!(seen.last().map(|(l, _)| l.as_str()), Some("walk"));
+    }
+
+    /// A contract-less skill under a contracted walk starts, runs about the built-in home at its
+    /// own scale, and hands back to the walk — the 0.15.1 behaviour Studio's actions rely on.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_contractless_skill_runs_beside_a_contracted_walk() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let walk_dir = tempfile::tempdir().unwrap();
+        for name in [
+            "policy.onnx",
+            "manifest.json",
+            "deployment-contract.json",
+            "deployment-runtime.json",
+            "deployment-execution.json",
+        ] {
+            std::fs::copy(
+                root.join("policies/walk").join(name),
+                walk_dir.path().join(name),
+            )
+            .unwrap();
+        }
+        let skill = root.join("duck-control/tests/fixtures/feedforward.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: walk_dir.path().join("policy.onnx"),
+                skills: vec![skill],
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        assert!(policy.contract(Net::Walk).is_some());
+        assert!(policy.contract(Net::Skill(0)).is_none());
+        let def = robotd_params::SkillDef {
+            name: "hop_stable".into(),
+            duration: 0.04,
+            command: [1.0, 0.0, 0.0],
+            unwind_s: 0.02,
+            params: robotd_params::SkillOverrides {
+                action_scale: Some(1.0),
+                gain_ratio: None,
+                feetech_p: None,
+            },
+            ..Default::default()
+        };
+        let mut c = Controller::new(
+            policy,
+            Tuning::default(),
+            SkillTuning {
+                skills: vec![def],
+                ..SkillTuning::default()
+            },
+        );
+        let sensors = duck_control::Sensors::default();
+        let command = Command::default();
+        assert_eq!(c.start_skill(0), Ok(true));
+        let step = c.step(&sensors, &command, false, 0.02, 1.0).unwrap();
+        assert_eq!(step.label, "hop_stable");
+        assert!(step.busy);
+        let mut labels = vec![];
+        for _ in 0..6 {
+            labels.push(
+                c.step(&sensors, &command, false, 0.02, 1.0)
+                    .unwrap()
+                    .label
+                    .into_owned(),
+            );
+        }
+        assert!(
+            labels.iter().any(|l| l == "hop_stable:unwind"),
+            "{labels:?}"
+        );
+        assert_eq!(
+            labels.last().map(String::as_str),
+            Some("walk"),
+            "{labels:?}"
+        );
+        assert!(!c.busy());
+    }
+
+    #[test]
     #[ignore = "requires ONNX Runtime >= 1.23"]
     fn roller_first_step_keeps_explicit_held_pose_filter_anchors() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1472,6 +1684,7 @@ mod tests {
         let own = robotd_params::SkillOverrides {
             action_scale: Some(0.8),
             gain_ratio: Some(0.5),
+            feetech_p: None,
         };
         assert_eq!(skill_tuning(&t, Some(&own), true, false), (0.8, 100));
         assert_eq!(skill_tuning(&t, Some(&own), false, true), (0.8, 100));

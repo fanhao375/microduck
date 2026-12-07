@@ -1008,6 +1008,25 @@ impl Chorale {
     }
 }
 
+/// The seed the beacon identity is taken from — replica (control.66).
+///
+/// 0.23.2 took it from the voice seed alone, and the voice seed is the bank's `.seed`: on every
+/// card flashed from one image that is the *same* baked value (the public 1104 image ships
+/// `283393626:5`), so two such ducks share the register and the sixteen-bit id. A beacon with this
+/// duck's register and id is its own reflection ([`Chorale::heard`]), so each drops the other's
+/// beacons and neither ever hears anybody — and the collision settling in [`Chorale::listen`] never
+/// runs, because it only fires for the same id under a *different* register.
+///
+/// So the board's own hardware id (`sounds::hardware_seed`: the SoC serial, burned into the chip)
+/// is mixed in. The voice — the quacks, the register the chorale seats by — is untouched; only the
+/// tie-break changes. Without a hardware id it is the voice seed, as before.
+pub fn beacon_seed(voice_seed: u32, hardware_seed: Option<u32>) -> u32 {
+    match hardware_seed {
+        Some(hardware) => sounds::seed_from_id(&format!("chorale:{voice_seed:08x}:{hardware:08x}")),
+        None => voice_seed,
+    }
+}
+
 /// A register byte as the pitch centre it stands for.
 fn register_hz(register: u8) -> f64 {
     proto::ChoraleBeacon::REGISTER_LOW_HZ
@@ -1622,6 +1641,52 @@ mod tests {
 
     fn c_register() -> u8 {
         chorale().register
+    }
+
+    /// Replica (control.66): two ducks from one image share the bank's `.seed`, so the same voice;
+    /// different boards give them different beacon ids, and each hears the other as a peer.
+    #[test]
+    fn same_voice_seed_on_two_boards_is_two_ducks() {
+        let voice = 283_393_626u32;
+        let pitch = sounds::Personality::from_seed(voice).pitch_center_hz;
+        let a = Chorale::with_round(pitch, beacon_seed(voice, Some(0x1234_5678)), None, 0);
+        let mut b = Chorale::with_round(pitch, beacon_seed(voice, Some(0x9ABC_DEF0)), None, 0);
+        assert_eq!(a.register, b.register, "one voice, one register");
+        assert_ne!(a.id, b.id, "different boards, different ids");
+        // And b hears a as somebody else, not as its own reflection.
+        let now = Instant::now();
+        b.set_active(true, now, None);
+        b.heard(&idle(a.id, a.register, 0), now);
+        assert_eq!(b.peers.len(), 1);
+        assert!(!b.collided);
+
+        // Before the fix: the voice seed alone — the same id, and a's beacon is dropped as b's own.
+        let old_a = Chorale::with_round(pitch, voice, None, 0);
+        let mut old_b = Chorale::with_round(pitch, voice, None, 0);
+        assert_eq!(old_a.id, old_b.id);
+        old_b.set_active(true, now, None);
+        old_b.heard(&idle(old_a.id, old_a.register, 0), now);
+        assert!(
+            old_b.peers.is_empty(),
+            "the bug: a peer taken for a reflection"
+        );
+    }
+
+    /// The same board keeps its id from one start to the next, and a board with no hardware id
+    /// keeps the voice-seed id it always had.
+    #[test]
+    fn the_beacon_id_is_stable_across_restarts() {
+        let voice = 283_393_626u32;
+        let pitch = sounds::Personality::from_seed(voice).pitch_center_hz;
+        let first = Chorale::with_round(pitch, beacon_seed(voice, Some(42)), None, 3);
+        let again = Chorale::with_round(pitch, beacon_seed(voice, Some(42)), None, 200);
+        assert_eq!((first.register, first.id), (again.register, again.id));
+        assert_eq!(beacon_seed(voice, None), voice);
+        // Pinned, so a change to the mix is a decision and not an accident.
+        assert_eq!(
+            beacon_seed(voice, Some(42)),
+            sounds::seed_from_id("chorale:10e43e5a:0000002a")
+        );
     }
 
     /// Two ducks on one id each re-derive theirs — from their registers, which differ — the next

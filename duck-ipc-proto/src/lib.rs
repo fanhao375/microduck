@@ -3453,6 +3453,87 @@ pub struct LaserDetectParams {
     pub search_hz: f64,
     /// Looks per second while a dot is being seen, and for a second after.
     pub track_hz: f64,
+    /// Replica (control.66): which laser to look for — red (the default, and the only
+    /// one before), green, or either. Absent on the wire is red, and red is not written, so a
+    /// red request is the bytes an older `mediad` already accepts.
+    #[serde(skip_serializing_if = "LaserColor::is_red")]
+    pub color: LaserColor,
+    /// Replica (control.66): luma a *green* dot's core must reach. A green laser clips the green
+    /// channel long before luma (Y is mostly G but not all of it): real green dots measured 230–242
+    /// at the core where a red one clips to 255. Not written while it is the default.
+    #[serde(skip_serializing_if = "LaserDetectParams::green_core_y_is_default")]
+    pub green_core_y: u8,
+    /// Replica (control.66): red chroma (V / Cr) a halo pixel must stay at or under to count as
+    /// green. Not written while it is the default.
+    #[serde(skip_serializing_if = "LaserDetectParams::green_v_max_is_default")]
+    pub green_v_max: u8,
+    /// Replica (control.66): blue chroma (U / Cb) a halo pixel must stay at or under to count as
+    /// green — generous, because right around the core a green dot's halo is cyan (U above grey).
+    /// Not written while it is the default.
+    #[serde(skip_serializing_if = "LaserDetectParams::green_u_max_is_default")]
+    pub green_u_max: u8,
+    /// Replica (control.66): how much more green the halo must be than the ring beyond it, as
+    /// median (U − V) against median (U − V). V alone cannot say it: a green laser's glow is wider
+    /// than the halo, so the ring beyond is *lower* in V than the halo. Not written while default.
+    #[serde(skip_serializing_if = "LaserDetectParams::green_min_contrast_is_default")]
+    pub green_min_contrast: u8,
+}
+
+/// Replica (control.66): the colour of the laser `media.laser` looks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LaserColor {
+    #[default]
+    Red,
+    Green,
+    /// Either: a dot passes if its halo passes as red or as green.
+    Any,
+}
+
+impl LaserColor {
+    pub fn is_red(&self) -> bool {
+        *self == Self::Red
+    }
+
+    pub fn red(self) -> bool {
+        matches!(self, Self::Red | Self::Any)
+    }
+
+    pub fn green(self) -> bool {
+        matches!(self, Self::Green | Self::Any)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Green => "green",
+            Self::Any => "any",
+        }
+    }
+}
+
+impl LaserDetectParams {
+    /// Replica green defaults, set from the owner's green-laser frames of 2026-12-05 (two dots on
+    /// a wooden desk next to a white mouse, eight dark frames): halo medians U 124–155, V 42–53;
+    /// halo-over-ring (U − V) contrast 7–21; green core luma 230–242. No green decoys were in those
+    /// frames, so `green_min_contrast` is untuned against decoys.
+    pub const GREEN_CORE_Y: u8 = 230;
+    pub const GREEN_V_MAX: u8 = 100;
+    pub const GREEN_U_MAX: u8 = 170;
+    pub const GREEN_MIN_CONTRAST: u8 = 6;
+
+    fn green_core_y_is_default(v: &u8) -> bool {
+        *v == Self::GREEN_CORE_Y
+    }
+    fn green_v_max_is_default(v: &u8) -> bool {
+        *v == Self::GREEN_V_MAX
+    }
+    fn green_u_max_is_default(v: &u8) -> bool {
+        *v == Self::GREEN_U_MAX
+    }
+    fn green_min_contrast_is_default(v: &u8) -> bool {
+        *v == Self::GREEN_MIN_CONTRAST
+    }
 }
 
 impl Default for LaserDetectParams {
@@ -3475,6 +3556,11 @@ impl Default for LaserDetectParams {
             // before a dot is first noticed. Tracking itself is unaffected.
             search_hz: 1.0,
             track_hz: 15.0,
+            color: LaserColor::Red,
+            green_core_y: Self::GREEN_CORE_Y,
+            green_v_max: Self::GREEN_V_MAX,
+            green_u_max: Self::GREEN_U_MAX,
+            green_min_contrast: Self::GREEN_MIN_CONTRAST,
         }
     }
 }
@@ -3514,9 +3600,13 @@ pub struct LaserDot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contrast: Option<i32>,
     /// Why the best candidate was rejected, when there was one and it was: `"not red enough"`,
-    /// `"no contrast"`, `"red on n sides"`.
+    /// `"no contrast"`, `"red on n sides"` (or `green` in place of `red`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejected: Option<String>,
+    /// Replica (control.66): the colour the dot's (or the candidate's) halo was judged as —
+    /// `"red"` or `"green"`; `red` above is then that colour's share. Absent from an older `mediad`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     /// The rate this look was taken at, looks per second.
     pub hz: f64,
     /// Scan time for this look, milliseconds.
@@ -6398,6 +6488,12 @@ pub struct SkillParams {
     /// Servo gain relative to the gait's, when this skill wants its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gain_ratio: Option<f64>,
+    /// Replica (control.66): the Feetech servo P while this skill runs, 1–32, absolute;
+    /// the walk contract's P comes back when it ends. On a `robot.setSkill`, 0 clears it and absent
+    /// keeps what the skill has. A build without it refuses the key (`deny_unknown_fields`), so a
+    /// client sends it only to a robot that reports `control_features.skill_feetech_p`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feetech_p: Option<u8>,
     /// The pose it starts from, and the only one the robot starts it in: `"standing"` or
     /// `"seated"`. Absent is standing on the way in and is what a standing skill answers; on a
     /// `robot.setSkill` for a skill that exists, absent keeps what it has.

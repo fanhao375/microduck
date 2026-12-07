@@ -212,6 +212,13 @@ impl<T: RobotIo> Safety<T> {
         self.io.feetech_control_status()
     }
 
+    /// Replica (control.66): the running skill's Feetech P, or `None` for the P the servos
+    /// were armed with. Passed straight through: the backend knows what it last wrote, and a write
+    /// that failed is tried again on the next call rather than remembered as done.
+    pub fn set_skill_p(&mut self, p: Option<u8>) -> Result<(), IoError> {
+        self.io.set_skill_p(p)
+    }
+
     pub fn feetech_snapshot(&self) -> Option<crate::feetech_snapshot::Snapshot> {
         self.io.feetech_snapshot()
     }

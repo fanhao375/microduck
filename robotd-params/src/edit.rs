@@ -632,6 +632,9 @@ impl Model {
                 overrides[key] = toml_edit::value(value);
             }
         }
+        if let Some(p) = skill.params.feetech_p {
+            overrides["feetech_p"] = toml_edit::value(i64::from(p));
+        }
         if !overrides.is_empty() {
             overrides.set_implicit(false);
             entry["params"] = toml_edit::Item::Table(overrides);
@@ -2431,6 +2434,7 @@ mod tests {
                 "person_detector",
                 "chorale",
                 "idle",
+                "camera_ae",
                 "pickup",
                 "theremin",
                 "laser",

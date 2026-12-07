@@ -650,6 +650,17 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Float,
         "How far a yawn tips the head, radians; negative is up",
     ),
+    // ── [camera_ae] (replica control.66) ─────────────────────────────────────
+    entry(
+        "camera_ae.max_exposure_lines",
+        Kind::Integer,
+        "longest camera shutter in sensor lines (absent = the sensor's default)",
+    ),
+    entry(
+        "camera_ae.max_digital_gain",
+        Kind::Float,
+        "camera digital gain ceiling, in multiples of 1x",
+    ),
     // ── [pickup] ─────────────────────────────────────────────────────────────
     feature(
         "pickup.enabled",
@@ -748,6 +759,31 @@ pub const REGISTRY: &[Entry] = &[
         "laser.min_contrast",
         Kind::Integer,
         "How much redder the halo must be than beyond it — raise if it chases red things",
+    ),
+    entry(
+        "laser.color",
+        Kind::Choice(&["red", "green", "any"]),
+        "which laser pointer to follow — red, green, or either",
+    ),
+    entry(
+        "laser.green_core_y",
+        Kind::Integer,
+        "luma a green dot's core must reach (a green laser does not clip luma)",
+    ),
+    entry(
+        "laser.green_v_max",
+        Kind::Integer,
+        "red chroma (V) a halo pixel must stay under to count as green",
+    ),
+    entry(
+        "laser.green_u_max",
+        Kind::Integer,
+        "blue chroma (U) a halo pixel must stay under to count as green",
+    ),
+    entry(
+        "laser.green_min_contrast",
+        Kind::Integer,
+        "how much greener (U-V) the halo must be than beyond it",
     ),
     entry(
         "laser.search_hz",

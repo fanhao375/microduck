@@ -523,6 +523,8 @@ fn main() -> ExitCode {
                             found.sensor.exposure,
                             exposure,
                             analogue_gain,
+                            params.camera_ae,
+                            Some(config.clone()),
                         ))
                     }
                     // A second loop on the same sensor fights the engine; `Metering` has the

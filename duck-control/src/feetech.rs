@@ -2061,6 +2061,12 @@ impl FeetechIo {
     pub fn set_servo_test(&mut self, parameters: Option<crate::hd1910_test::Parameters>) {
         self.hd1910.test_parameters = parameters;
     }
+    /// Replica (control.66): where a skill P in the servos' RAM is recorded while it is there
+    /// (see [`crate::hd1910::State::set_skill_p`]). robotd sets it before startup; unset, nothing
+    /// is recorded and nothing is recovered.
+    pub fn set_skill_p_marker(&mut self, path: Option<std::path::PathBuf>) {
+        self.hd1910.skill_p_marker = path;
+    }
     fn gain_mode(&self) -> &'static str {
         if self.hd1910.test_parameters.is_some() {
             "hd1910_servo_parameters_file_relax_p_restored_d0_limit1000"
@@ -2082,6 +2088,8 @@ impl FeetechIo {
         self.bus.verify_torque(&ids, false)?;
         self.torque_enabled = false;
         self.torque_state_confirmed = Some(false);
+        // Replica (control.66): a skill P the last run left in RAM, put back while limp.
+        self.hd1910.recover_skill_p(&mut self.bus, &ids);
         if matches!(self.imu, TrunkImu::Bus { .. }) {
             self.bus.identify_imu()?;
             // A prior diagnostic snapshot may predate the control identity binding.
@@ -2434,6 +2442,17 @@ impl RobotIo for FeetechIo {
         self.command_clamps_total = self.command_clamps_total.saturating_add(clamps);
         Ok(())
     }
+    fn set_skill_p(&mut self, p: Option<u8>) -> Result<()> {
+        // Asked every tick: nothing to do, and nothing allocated, on the common one.
+        if p.is_none() && self.hd1910.skill_p().is_none() {
+            return Ok(());
+        }
+        let ids = self.ids();
+        if p.is_some() && !self.command_enabled {
+            return Err(error("skill P needs torque on"));
+        }
+        self.hd1910.set_skill_p(&mut self.bus, &ids, p)
+    }
     fn set_gain(&mut self, _kp: u16) -> Result<()> {
         // XL330 gains are not a portable unit. Retain the configured HD1910
         // controller gains; explicit relax uses the native torque register.
@@ -2480,6 +2499,11 @@ impl RobotIo for FeetechIo {
                     )));
                 }
             }
+        } else if let Err(e) = self.hd1910.release_skill_p(&mut self.bus, &ids) {
+            // Replica (control.66): the armed P back over a skill P before the torque goes. A
+            // relax that armed with torque off writes its pre-arm P after this anyway; the
+            // marker stays until something confirmed, for the next start to finish.
+            tracing::warn!(error = %e, "armed P not confirmed back before torque off");
         }
         self.command_enabled = false;
         self.torque_state_confirmed = None;
@@ -2518,7 +2542,16 @@ impl RobotIo for FeetechIo {
         self.command_enabled = on;
         self.torque_state_confirmed = Some(on);
         if !on {
+            // Replica (control.66): with the armed P confirmed back before the torque went, or
+            // the relax's own pre-arm rows written and verified now, no skill P is left in RAM.
+            // Neither (armed with torque already on, and the write back failed): the marker
+            // stays, and the next start puts the P back.
+            let restored =
+                self.hd1910.skill_p().is_none() || self.hd1910.diagnostics().restore_pending;
             self.hd1910.disarm(&mut self.bus)?;
+            if restored {
+                self.hd1910.forget_skill_p();
+            }
         }
         Ok(())
     }
@@ -5190,6 +5223,112 @@ mod hd1910_transport_tests {
                 .iter()
                 .all(|(_, a, p)| [40, 42, 48, 50, 51].contains(a) && (*a != 50 || p.len() == 1))
         );
+    }
+
+    /// Replica (control.66): a skill's own P goes to RAM P (50) on every joint with torque on,
+    /// the armed (contract) P comes back when the skill ends, EEPROM P (21) is never written, and
+    /// a relax mid-skill leaves the pre-arm P, as a relax always did.
+    #[test]
+    fn skill_p_is_written_to_ram_and_the_armed_p_comes_back() {
+        let dir = std::env::temp_dir().join(format!("skill-p-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker.json");
+        let (bus, device) = emulator(false);
+        let mut io = FeetechIo::from_bus(bus, calibration()).unwrap();
+        io.set_skill_p_marker(Some(marker.clone()));
+        for _ in 0..30 {
+            io.read().unwrap();
+        }
+        let p_at = |device: &Emulator| -> Vec<u8> {
+            crate::model::JOINT_IDS
+                .iter()
+                .map(|id| device.regs.lock().unwrap()[*id as usize][50])
+                .collect()
+        };
+        let armed = crate::deployment::firmware_p();
+        // Limp: refused, nothing written.
+        assert!(io.set_skill_p(Some(16)).is_err());
+        assert!(!marker.exists());
+        io.set_torque(true).unwrap();
+        assert!(p_at(&device).iter().all(|p| *p == armed));
+        io.set_skill_p(Some(16)).unwrap();
+        assert!(p_at(&device).iter().all(|p| *p == 16));
+        let m: crate::hd1910::SkillPMarker =
+            serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        assert_eq!((m.skill_p, m.armed_p), (16, armed));
+        assert_eq!(
+            m.pre_arm.as_ref().map(Vec::len),
+            Some(crate::model::JOINT_IDS.len())
+        );
+        assert!(m.pre_arm.unwrap().iter().all(|(_, p)| *p == 32));
+        // Asked again: no second write.
+        let before = device.writes.lock().unwrap().len();
+        io.set_skill_p(Some(16)).unwrap();
+        assert_eq!(device.writes.lock().unwrap().len(), before);
+        // Out of range: refused before anything is written.
+        assert!(io.set_skill_p(Some(33)).is_err());
+        assert!(p_at(&device).iter().all(|p| *p == 16));
+        // The skill ends.
+        io.set_skill_p(None).unwrap();
+        assert!(p_at(&device).iter().all(|p| *p == armed));
+        assert!(!marker.exists());
+        // Again, and this time the robot is relaxed mid-skill.
+        io.set_skill_p(Some(12)).unwrap();
+        assert!(marker.exists());
+        io.set_torque(false).unwrap();
+        assert!(
+            p_at(&device).iter().all(|p| *p == 32),
+            "relax leaves the pre-arm P"
+        );
+        assert!(!marker.exists());
+        assert_eq!(io.hd1910.skill_p(), None);
+        io.set_skill_p(None).unwrap();
+        // EEPROM P untouched throughout.
+        assert!(
+            device
+                .writes
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, a, _)| *a != 21)
+        );
+        for id in crate::model::JOINT_IDS {
+            assert_eq!(
+                &device.regs.lock().unwrap()[id as usize][21..24],
+                &[32, 40, 0]
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Replica (control.66): a robotd that died with a skill P in the servos leaves its marker;
+    /// the next start puts the pre-arm P back while limp, before anything is armed.
+    #[test]
+    fn a_skill_p_left_by_a_dead_run_is_put_back_at_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("skill-p-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker.json");
+        let (bus, device) = emulator(false);
+        let mut io = FeetechIo::from_bus(bus, calibration()).unwrap();
+        io.set_skill_p_marker(Some(marker.clone()));
+        for _ in 0..30 {
+            io.read().unwrap();
+        }
+        io.set_torque(true).unwrap();
+        io.set_skill_p(Some(16)).unwrap();
+        // The process dies here: nothing restores, torque stays on. The next one opens the port.
+        let bus = io.bus;
+        for id in crate::model::JOINT_IDS {
+            assert_eq!(device.regs.lock().unwrap()[id as usize][50], 16);
+        }
+        let mut next = FeetechIo::for_startup(bus, calibration()).unwrap();
+        next.set_skill_p_marker(Some(marker.clone()));
+        next.confirm_startup_limp().unwrap();
+        for id in crate::model::JOINT_IDS {
+            assert_eq!(device.regs.lock().unwrap()[id as usize][50], 32);
+        }
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

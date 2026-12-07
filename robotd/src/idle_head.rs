@@ -105,6 +105,13 @@ impl IdleHead {
         }
     }
 
+    /// New tuning, in place — replica (control.66): `[idle]` is re-read live (`live_play`). The
+    /// spell in progress carries on under the new numbers; switched off, the caller stops calling
+    /// the robot still and it fades out the way it does when the robot moves.
+    pub fn retune(&mut self, tuning: IdleParams) {
+        self.tuning = tuning;
+    }
+
     /// How long the robot has to be still before this starts.
     pub fn after(&self) -> Duration {
         Duration::from_secs_f64(self.tuning.after_s)

@@ -58,6 +58,9 @@ impl RobotIo for HardwareIo {
     fn feetech_control_status(&self) -> Option<crate::feetech::FeetechControlStatus> {
         self.inner().feetech_control_status()
     }
+    fn set_skill_p(&mut self, p: Option<u8>) -> Result<()> {
+        self.inner_mut().set_skill_p(p)
+    }
     fn feetech_snapshot(&self) -> Option<crate::feetech_snapshot::Snapshot> {
         self.inner().feetech_snapshot()
     }

@@ -219,6 +219,12 @@ pub trait RobotIo {
         self.feetech_diagnostics().as_ref().map(Into::into)
     }
 
+    /// Replica (control.66): a running skill's own Feetech P (`Some`), or the P the servos
+    /// were armed with back (`None`). Only the Feetech backend has one; everything else ignores it.
+    fn set_skill_p(&mut self, _p: Option<u8>) -> Result<()> {
+        Ok(())
+    }
+
     /// Has the orientation filter converged? False for the first moments after startup.
     fn imu_ready(&self) -> bool {
         true

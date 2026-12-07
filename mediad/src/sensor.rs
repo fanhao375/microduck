@@ -81,6 +81,9 @@ pub struct Exposure {
     /// The longest shutter asked for, in lines. Below the frame length on every sensor here, since
     /// a driver answers a longer exposure by stretching the frame rather than clamping.
     pub hard_lines: f64,
+    /// Replica (control.66): the most `[camera_ae] max_exposure_lines` may raise
+    /// `hard_lines` to — what the pinned mode holds at its full frame rate.
+    pub frame_lines: f64,
     /// The analogue gain register value that means 1x.
     pub unity_gain: u32,
     /// Analogue gain ceiling, in multiples of 1x.
@@ -110,7 +113,12 @@ pub const IMX219: Sensor = Sensor {
     exposure: Exposure {
         // One line is ~19.05 µs in the pinned mode, which is 1766 lines long.
         soft_lines: 600.0,
-        hard_lines: 1200.0,
+        // Replica (control.66): 1700, official 1200. duck-3369 sat at 1200 lines, 11x
+        // analogue and 16x digital with a mean luma of 31–36 (setpoint 90) in ordinary home light,
+        // 2026-12-05. The mode is 1766 lines and the prototype measured 1762 holding 29.96 fps (see
+        // `exposure.rs`), so 1700 keeps 30 fps with a margin: ~42 % more light, ~32 ms of shutter.
+        hard_lines: 1700.0,
+        frame_lines: 1760.0,
         unity_gain: 256,
         max_analogue: 11.0,
         start_lines: 600,
@@ -140,6 +148,7 @@ pub const GC2093: Sensor = Sensor {
     exposure: Exposure {
         soft_lines: 385.0,
         hard_lines: 773.0,
+        frame_lines: 773.0,
         unity_gain: 64,
         max_analogue: 11.0,
         start_lines: 385,
@@ -427,7 +436,18 @@ mod tests {
             let soft_ms = sensor.exposure.soft_lines * line_us(sensor) / 1000.0;
             let hard_ms = sensor.exposure.hard_lines * line_us(sensor) / 1000.0;
             assert!((soft_ms - 11.4).abs() < 0.1, "{}: {soft_ms}", sensor.name());
-            assert!((hard_ms - 22.9).abs() < 0.1, "{}: {hard_ms}", sensor.name());
+            // Replica (control.66): the IMX219's hard cap is 1700 lines (32.4 ms, still 30 fps — its
+            // mode is 1766 lines); the GC2093 keeps the official 22.9 ms.
+            let want = match sensor.id {
+                CameraSensor::Imx219 => 32.4,
+                CameraSensor::Gc2093 => 22.9,
+            };
+            assert!((hard_ms - want).abs() < 0.1, "{}: {hard_ms}", sensor.name());
+            assert!(
+                sensor.exposure.hard_lines <= sensor.exposure.frame_lines,
+                "{}",
+                sensor.name()
+            );
         }
     }
 

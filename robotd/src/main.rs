@@ -32,6 +32,7 @@ mod idle_head;
 mod intents;
 mod laser;
 mod leds;
+mod live_play;
 mod params;
 mod pickup;
 mod posture;
@@ -41,6 +42,7 @@ mod raw_stream;
 mod roller;
 mod selftrained_profile;
 mod service_client;
+mod skill_p;
 mod soc;
 mod soccer;
 mod sound;
@@ -83,6 +85,12 @@ type PowerOff = Arc<dyn Fn() + Send + Sync>;
 /// sensor-input / actuator-output contract a model sees changes.
 // API 2 adds explicit recurrent state; API 3 the mouth family (obs[1,65] -> actions[1,15], the
 // mouth a policy joint). API 1 and 2 models remain supported.
+/// Replica (control.66): where a running skill's Feetech P is recorded while it is in the
+/// servos' RAM. Beside the vet book rather than in `/run`: a board reboot does not power-cycle the
+/// servos, so their RAM P outlives a tmpfs. Undoing it while limp writes the pre-arm P, which is
+/// also what a servo power cycle would have left, so a stale marker costs one harmless write.
+const SKILL_P_MARKER: &str = "/var/lib/robot/robotd-feetech-skill-p.json";
+
 const MODEL_API: u32 = 3;
 
 /// Socket mode. Same reasoning as `updaterd`'s: the group decides who may ask.
@@ -1028,9 +1036,10 @@ struct RobotState {
     /// so "the feature is not turned on" is the answer most of these refusals want, and
     /// sending that person to look at `tofd` wastes their evening.
     theremin_allowed: bool,
-    /// Whether this robot's config allows it to sing with others. Read once at startup, like the
-    /// policies: `[chorale] accept`, false by default.
-    chorale_accepted: bool,
+    /// Whether this robot's config allows it to sing with others: `[chorale] accept`, false by
+    /// default. Replica (control.66): live — the loop stores what `live_play` last read from the
+    /// file, so 允许合唱 on Studio's 玩法 page takes effect without a restart.
+    chorale_accepted: AtomicBool,
     /// `walk` or `roller`, as `robot.mode` reports it.
     ///
     /// Not constant any more: `robot.setMode` switches it while the robot runs, so this is stored
@@ -1152,7 +1161,7 @@ impl RobotState {
             laser_on: AtomicBool::new(false),
             theremin_on: AtomicBool::new(false),
             theremin_allowed: params.theremin.enabled && params.audio.enabled,
-            chorale_accepted: params.chorale.accept,
+            chorale_accepted: AtomicBool::new(params.chorale.accept),
             mode: AtomicU8::new(mode_code(params.policy.mode)),
             fallen: AtomicBool::new(false),
             moving: AtomicBool::new(false),
@@ -2262,6 +2271,9 @@ fn open_bus(
                 None => duck_control::feetech::FeetechIo::for_startup(raw, calibration.clone())?,
             };
             io.set_servo_test(servo_test);
+            // Replica (control.66): a skill's own P is recorded here while it is in the servos'
+            // RAM, and put back by `confirm_startup_limp` below if the last run died with it.
+            io.set_skill_p_marker(Some(PathBuf::from(SKILL_P_MARKER)));
             let initialized = (|| -> Result<(), Box<dyn std::error::Error>> {
                 io.confirm_startup_limp()?;
                 if let Some(state) = state {
@@ -3389,7 +3401,14 @@ async fn control_loop<T: RobotIo>(
     // The speaker level, over whatever the board left (`aic3104-init.service` runs before this unit
     // and sets the HAT codec's full level). On the configured card, or the board's own codec where
     // it fell back to `default` — the face board's RK809 (`SpeakerCodec`).
+    //
+    // Replica (control.66): on Feetech only when the file sets `[audio] volume` itself — control.49
+    // never touched the mixer, and 0.23.2 forced 100 % at every start (`Params::parse`).
+    if params.audio.enabled && params.audio_volume_left_alone {
+        tracing::info!("speaker level left as the board set it ([audio] volume not set)");
+    }
     if params.audio.enabled
+        && !params.audio_volume_left_alone
         && let Some(mixer) = params.audio.speaker_mixer(&cards)
     {
         match robotd_params::set_speaker_volume(&mixer, params.audio.volume) {
@@ -3486,6 +3505,11 @@ async fn control_loop<T: RobotIo>(
     let mut playing: Option<emotion::Playing> = None;
     // The robot looking around while nothing is happening — see `idle_head`. Seeded from the
     // clock, so two robots side by side do not glance in step.
+    // Replica (control.66): which Feetech P a running skill wants — see `skill_p`.
+    let mut skill_p = skill_p::SkillP::default();
+    // Replica (control.66): `[chorale] accept` and `[idle]` followed live — see `live_play`.
+    let live_play = live_play::LivePlay::spawn(live_play::Play::of(&params), params_path.clone());
+    let mut play_now = live_play.get();
     let mut idle_head = idle_head::IdleHead::new(
         params.idle,
         std::time::SystemTime::now()
@@ -3499,21 +3523,30 @@ async fn control_loop<T: RobotIo>(
 
     // The chorale. Off unless the config opted in — see `[chorale] accept`, and note that off
     // means putting nothing on the air rather than declining politely.
-    let mut chorale = (params.chorale.accept && params.audio.enabled)
-        .then(|| {
-            let personality = voice.as_mut().and_then(|v| v.personality())?;
-            // `DUCK_CHORALE_PIECE=<id>` pins the conductor's pick — a bench lever for testing
-            // one piece, read once like everything else about this process's configuration.
-            let forced_piece = std::env::var("DUCK_CHORALE_PIECE")
-                .ok()
-                .and_then(|v| v.parse::<u8>().ok());
-            Some(chorale::Chorale::new(
-                personality.pitch_center_hz,
-                personality.seed,
-                forced_piece,
-            ))
-        })
-        .flatten();
+    //
+    // Replica (control.66): the beacon identity mixes in this board's own hardware id (the SoC
+    // serial `sounds::hardware_seed` reads), so two ducks flashed from one image — which share the
+    // baked voice bank and its `.seed`, so the same register *and* the same id — do not each take
+    // the other's beacon for their own reflection. The voice itself is untouched.
+    let chorale_hardware = sounds::hardware_seed().ok();
+    // `DUCK_CHORALE_PIECE=<id>` pins the conductor's pick — a bench lever for testing one piece,
+    // read once like everything else about this process's configuration.
+    let chorale_forced_piece = std::env::var("DUCK_CHORALE_PIECE")
+        .ok()
+        .and_then(|v| v.parse::<u8>().ok());
+    let build_chorale = |voice: &mut Option<sound::Sound>| {
+        let personality = voice.as_mut().and_then(|v| v.personality())?;
+        Some(chorale::Chorale::new(
+            personality.pitch_center_hz,
+            chorale::beacon_seed(personality.seed, chorale_hardware),
+            chorale_forced_piece,
+        ))
+    };
+    let mut chorale = if params.chorale.accept && params.audio.enabled {
+        build_chorale(&mut voice)
+    } else {
+        None
+    };
     if chorale.is_some() {
         tracing::warn!("chorale: this robot will sing with others");
     }
@@ -4961,7 +4994,30 @@ async fn control_loop<T: RobotIo>(
         // chorale owns the head then). The mode is asked every tick because `robot.setMode`
         // changes it under the loop — and the roller has it off by default, its network folding
         // under a head command it was not trained with (`IdleParams::enabled_in`).
-        let still = params.idle.enabled_in(policy_cfg.mode)
+        // Replica (control.66): what the 玩法 settings say now — one atomic load.
+        let play = live_play.get();
+        if play.idle != play_now.idle {
+            idle_head.retune(play.idle);
+        }
+        if play.chorale_accept != play_now.chorale_accept {
+            state
+                .chorale_accepted
+                .store(play.chorale_accept, Ordering::Relaxed);
+            if play.chorale_accept {
+                if chorale.is_none() && params.audio.enabled {
+                    chorale = build_chorale(&mut voice);
+                }
+                if chorale.is_some() {
+                    tracing::warn!("chorale: this robot will sing with others (allowed live)");
+                }
+            } else if let Some(ensemble) = chorale.as_mut() {
+                // Off: stop, and the next tick withdraws the beacon — nothing on the air.
+                ensemble.set_active(false, tick_start, None);
+                tracing::warn!("chorale: no longer allowed; stopped and off the air");
+            }
+        }
+        play_now = play;
+        let still = play.idle.enabled_in(policy_cfg.mode)
             && was_driving
             && !in_limp_fall
             && !pickup_paused
@@ -5604,7 +5660,10 @@ async fn control_loop<T: RobotIo>(
         let mut chorale_state = None;
         if let Some(ensemble) = chorale.as_mut() {
             if let Some((active, piece_pin)) = intents.take_chorale_request() {
-                ensemble.set_active(active, tick_start, piece_pin);
+                // A start that raced the switch going off is dropped; a stop always goes through.
+                if !active || play_now.chorale_accept {
+                    ensemble.set_active(active, tick_start, piece_pin);
+                }
             }
             for heard in intents.take_chorale_heard() {
                 ensemble.heard(&heard, tick_start);
@@ -5747,6 +5806,17 @@ async fn control_loop<T: RobotIo>(
                     *target = measured;
                 }
             }
+        }
+        // Replica (control.66): a running skill's own Feetech P, the armed P otherwise — see
+        // `skill_p`. Before the targets, so a skill's first tick already runs at its P.
+        if feetech {
+            let wanted = skill_p.want(
+                controller.as_ref().and_then(Controller::driving_skill),
+                driving,
+                safety.fallen(),
+            );
+            let result = safety.set_skill_p(wanted).map_err(|e| e.to_string());
+            skill_p.result(wanted, result);
         }
         if startup_pose_ready {
             last_targets = targets;
@@ -6125,6 +6195,12 @@ async fn control_loop<T: RobotIo>(
         f64::from_bits(state.battery_v.load(Ordering::Relaxed)),
         true,
     );
+    // Replica (control.66): a skill's own P never outlives the loop. Torque stays as it is (as
+    // upstream), but a stop mid-skill puts the armed P back first; a failure leaves the marker for
+    // the next start to finish.
+    if let Err(e) = safety.set_skill_p(None) {
+        tracing::warn!(error = %e, "armed servo P not confirmed back as the loop stopped");
+    }
     // Like upstream, service teardown does not implicitly change motor torque.
     // Installation/power-off tools must explicitly request robot.relax beforehand.
     tracing::info!("control loop stopped");
@@ -6988,6 +7064,7 @@ fn skills_report(state: &RobotState) -> proto::SkillsResult {
                 chain: Some(skill.chain),
                 action_scale: skill.params.action_scale,
                 gain_ratio: skill.params.gain_ratio,
+                feetech_p: skill.params.feetech_p,
                 entry_pose: (!skill.entry_pose.is_standing())
                     .then(|| skill.entry_pose.as_str().to_owned()),
                 overridden: overridden.contains(&skill.name),
@@ -7127,6 +7204,18 @@ fn set_skill_request(
             gain_ratio: p
                 .gain_ratio
                 .or(existing.as_ref().and_then(|s| s.params.gain_ratio)),
+            // Replica (control.66): 0 clears it — back to the walk contract's P — because an
+            // absent key keeps what the skill has, like every other field here.
+            feetech_p: match p.feetech_p {
+                Some(0) => None,
+                Some(p @ 1..=32) => Some(p),
+                Some(p) => {
+                    return proto::IntentResult::refused(format!(
+                        "feetech_p {p} is not a Feetech firmware P: 1 to 32, or 0 for the walk contract's"
+                    ));
+                }
+                None => existing.as_ref().and_then(|s| s.params.feetech_p),
+            },
         },
     };
 
@@ -8094,7 +8183,7 @@ fn dispatch(
         // moves the mouth and the head, so an un-opted-in robot does not merely decline, it never
         // goes on the air at all.
         proto::Call::RobotChorale(p) => {
-            let result = if !state.chorale_accepted {
+            let result = if !state.chorale_accepted.load(Ordering::Relaxed) {
                 proto::ChoraleResult {
                     accepted: false,
                     reason: Some(
@@ -8393,6 +8482,24 @@ struct ControlFeatures {
     laser_track: bool,
     follow: bool,
     autonomous: bool,
+    /// Replica (control.66): the duck's own habits that came with 0.23.2 (`[idle]`, the pickup
+    /// pause, the startup speaker level) are off unless the file turns them on, and Studio may
+    /// write `[idle]` / `[audio] greet` — a build without this would refuse a file with `[idle]`
+    /// no worse than it already does, but would run the look-around by default.
+    quiet_defaults: bool,
+    /// Replica (control.66): `[policy.skill.params] feetech_p` and `robot.setSkill`'s
+    /// `feetech_p` are understood and applied (`skill_p`).
+    skill_feetech_p: bool,
+    /// Replica (control.66): `[chorale] accept` and `[idle]` are re-read from the file while
+    /// running (`live_play`), so Studio may say 马上生效 for them instead of 重启鸭子后生效.
+    live_play: bool,
+    /// Replica (control.66): `[laser] color` (red / green / any) is understood, so Studio may
+    /// write it. A build without it does not follow it (a 0.23.2-line build drops the unknown key
+    /// with a warning and stays red; an older one may refuse the file).
+    laser_color: bool,
+    /// Replica (control.66): this release's `mediad` follows `[camera_ae]` (shutter and digital
+    /// gain ceilings of the software auto-exposure), so Studio's camera page may write it.
+    camera_ae: bool,
 }
 
 /// The Feetech robot's autonomy — `robot.autonomous` and autonomous soccer — accepted and
@@ -8413,6 +8520,11 @@ impl ControlFeatures {
             laser_track: true,
             follow: true,
             autonomous: !feetech || FEETECH_AUTONOMY_ENABLED,
+            quiet_defaults: feetech,
+            skill_feetech_p: feetech,
+            live_play: feetech,
+            laser_color: feetech,
+            camera_ae: feetech,
         }
     }
 
@@ -8984,6 +9096,54 @@ mod tests {
         assert_eq!(skill.duration, 4.0, "kept");
         assert_eq!(skill.command, [1.0, 0.0, 0.0], "changed");
         assert_eq!(skill.path.as_deref(), Some(onnx.as_path()), "kept");
+    }
+
+    /// Replica (control.66): `feetech_p` is kept when a call leaves it out, cleared by 0, refused
+    /// outside 1..=32, and reported back by `robot.skills`.
+    #[test]
+    fn a_skill_feetech_p_is_kept_cleared_by_zero_and_range_checked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let onnx = dir.path().join("handstand.onnx");
+        std::fs::write(
+            &onnx,
+            include_bytes!("../../duck-control/tests/fixtures/feedforward.onnx"),
+        )
+        .expect("write");
+        let (_cfg, state) = state_over("");
+        let intents = Intents::default();
+        let call = |feetech_p: Option<u8>, command: Option<[f64; 3]>| {
+            set_skill_request(
+                &proto::SkillParams {
+                    name: "handstand".to_owned(),
+                    path: Some(onnx.display().to_string()),
+                    duration: Some(30.0),
+                    command,
+                    feetech_p,
+                    ..Default::default()
+                },
+                &state,
+                &intents,
+            )
+        };
+        let reported = || {
+            skills_report(&state)
+                .skills
+                .into_iter()
+                .find(|s| s.name == "handstand")
+                .and_then(|s| s.feetech_p)
+        };
+        assert!(call(Some(16), None).accepted);
+        assert_eq!(reported(), Some(16));
+        assert!(call(None, Some([0.0, 0.0, 0.0])).accepted);
+        assert_eq!(reported(), Some(16), "kept when left out");
+        let refused = call(Some(33), None);
+        assert!(!refused.accepted);
+        assert!(refused.reason.unwrap_or_default().contains("1 to 32"));
+        assert_eq!(reported(), Some(16), "a refusal changes nothing");
+        assert!(call(Some(0), None).accepted);
+        assert_eq!(reported(), None, "0 is the walk contract's P");
+        let text = std::fs::read_to_string(&state.config_path).unwrap();
+        assert!(!text.contains("feetech_p"), "{text}");
     }
 
     /// **A path that is not there is refused now rather than reported degraded later.**
@@ -10588,12 +10748,17 @@ mod tests {
             ControlFeatures {
                 laser_track: true,
                 follow: true,
-                autonomous: true
+                autonomous: true,
+                quiet_defaults: true,
+                skill_feetech_p: true,
+                live_play: true,
+                laser_color: true,
+                camera_ae: true,
             }
         );
         assert_eq!(
             serde_json::to_value(ControlFeatures::for_backend(true)).unwrap(),
-            serde_json::json!({"laser_track": true, "follow": true, "autonomous": true})
+            serde_json::json!({"laser_track": true, "follow": true, "autonomous": true, "quiet_defaults": true, "skill_feetech_p": true, "live_play": true, "laser_color": true, "camera_ae": true})
         );
         for feetech in [false, true] {
             let mut state = state();
@@ -10672,7 +10837,7 @@ mod tests {
                     serde_json::from_str(&ipc_response(Arc::new(state), query()).await).unwrap();
                 let mut expected = report.clone();
                 if feetech {
-                    expected["control_features"] = serde_json::json!({"laser_track": true, "follow": true, "autonomous": true});
+                    expected["control_features"] = serde_json::json!({"laser_track": true, "follow": true, "autonomous": true, "quiet_defaults": true, "skill_feetech_p": true, "live_play": true, "laser_color": true, "camera_ae": true});
                 }
                 assert_eq!(reply["result"], expected, "feetech={feetech}");
             }
@@ -10689,7 +10854,7 @@ mod tests {
             assert_eq!(
                 reply["result"].get("control_features"),
                 feetech
-                    .then(|| serde_json::json!({"laser_track": true, "follow": true, "autonomous": true}))
+                    .then(|| serde_json::json!({"laser_track": true, "follow": true, "autonomous": true, "quiet_defaults": true, "skill_feetech_p": true, "live_play": true, "laser_color": true, "camera_ae": true}))
                     .as_ref(),
                 "raw report, feetech={feetech}"
             );
@@ -13087,8 +13252,14 @@ mod tests {
         assert_eq!(policy.walk, Some(walk));
         assert_eq!(policy.stand, Some("none".into()));
         assert_eq!(policy.kick_left, Some("none".into()));
-        assert!(policy.resolved().stand.is_none(), "no stock stand behind it");
-        assert!(policy.resolved().kick_left.is_none(), "no stock kick behind it");
+        assert!(
+            policy.resolved().stand.is_none(),
+            "no stock stand behind it"
+        );
+        assert!(
+            policy.resolved().kick_left.is_none(),
+            "no stock kick behind it"
+        );
         assert!(errors.get(Slot::Stand).is_some());
         assert!(errors.get(Slot::KickLeft).is_some());
         assert!(errors.get(Slot::Walk).is_none());

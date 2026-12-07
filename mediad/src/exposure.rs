@@ -85,8 +85,14 @@ const DEADBAND: f64 = 0.12;
 
 /// ISP digital gain ceiling, in multiples. Well under what the ISP will accept, because past this
 /// the picture is brighter and no more legible. The ISP's, not the sensor's, so it is the same on
-/// every sensor — and so is its unit: 256 is 1x.
+/// every sensor — and so is its unit: 256 is 1x. The default of `[camera_ae] max_digital_gain`
+/// (replica control.66), which may lower or raise it.
+#[cfg(test)]
 const MAX_DIGITAL: f64 = 16.0;
+
+/// Replica (control.66): how often the AE thread looks at the config file's stamp for
+/// `[camera_ae]`, in ticks (2 = once a second).
+const CONFIG_TICKS: u32 = 2;
 const DIGITAL_UNITY: f64 = 256.0;
 
 /// What the loop writes to the sensor, in the sensor's own units.
@@ -104,6 +110,8 @@ pub struct Controls {
 #[derive(Debug, Clone, Copy)]
 pub struct Ae {
     limits: Exposure,
+    /// Digital gain ceiling, in multiples (replica: `[camera_ae] max_digital_gain`).
+    max_digital: f64,
     exposure: f64,
     analogue: f64,
     digital: f64,
@@ -117,12 +125,34 @@ impl Ae {
     pub fn starting_at(limits: Exposure, exposure_lines: u32, analogue_gain_reg: u32) -> Self {
         Self {
             limits,
+            max_digital: robotd_params::CameraAeParams::default().max_digital_gain,
             exposure: (exposure_lines as f64).clamp(4.0, limits.hard_lines),
             analogue: (analogue_gain_reg as f64 / f64::from(limits.unity_gain))
                 .clamp(1.0, limits.max_analogue),
             digital: 1.0,
             written: None,
         }
+    }
+
+    /// Replica (control.66): new ceilings from `[camera_ae]`, applied from the next step.
+    /// The shutter ceiling is the sensor's default unless the file names one, and never past what
+    /// the mode holds at full frame rate ([`Exposure::frame_lines`]) nor under the soft cap.
+    pub fn retune(&mut self, base: Exposure, config: &robotd_params::CameraAeParams) {
+        let hard = config
+            .max_exposure_lines
+            .map_or(base.hard_lines, |lines| f64::from(lines))
+            .clamp(base.soft_lines, base.frame_lines);
+        self.limits.hard_lines = hard;
+        self.max_digital = config.max_digital_gain.clamp(1.0, 64.0);
+        self.exposure = self.exposure.min(hard);
+        self.digital = self.digital.min(self.max_digital);
+        // Re-split the budget under the new ceilings at the next step, even inside the deadband.
+        self.written = None;
+    }
+
+    /// The ceilings in force: (shutter lines, digital gain).
+    pub fn ceilings(&self) -> (f64, f64) {
+        (self.limits.hard_lines, self.max_digital)
     }
 
     /// Whether every control the sensor has is at its ceiling — the one state in which a dark
@@ -161,13 +191,14 @@ impl Ae {
             max_analogue,
             ..
         } = self.limits;
+        let max_digital = self.max_digital;
         let budget = (self.exposure * self.analogue * self.digital * ratio.powf(0.6))
-            .clamp(4.0, hard_lines * max_analogue * MAX_DIGITAL);
+            .clamp(4.0, hard_lines * max_analogue * max_digital);
 
         self.exposure = budget.min(soft_lines);
         self.analogue = (budget / self.exposure).clamp(1.0, max_analogue);
         self.exposure = (budget / self.analogue).clamp(self.exposure, hard_lines);
-        self.digital = (budget / (self.exposure * self.analogue)).clamp(1.0, MAX_DIGITAL);
+        self.digital = (budget / (self.exposure * self.analogue)).clamp(1.0, max_digital);
 
         let next = self.controls();
         if self.written == Some(next) {
@@ -236,6 +267,9 @@ pub fn spawn(
     limits: Exposure,
     exposure_lines: u32,
     analogue_gain_reg: u32,
+    // Replica (control.66): `[camera_ae]` as started, and the file to follow it in.
+    ae_config: robotd_params::CameraAeParams,
+    config_path: Option<std::path::PathBuf>,
 ) -> Stop {
     let stop = Stop::default();
     let mine = stop.clone();
@@ -253,6 +287,15 @@ pub fn spawn(
         .name("auto-exposure".into())
         .spawn(move || {
             let mut ae = Ae::starting_at(limits, exposure_lines, analogue_gain_reg);
+            ae.retune(limits, &ae_config);
+            let mut ae_config = ae_config;
+            let mut stamp = config_path.as_deref().map(robotd_params::config_stamp);
+            let mut config_ticks = 0u32;
+            tracing::info!(
+                shutter_max_lines = ae.ceilings().0,
+                digital_max = ae.ceilings().1,
+                "auto-exposure ceilings ([camera_ae])"
+            );
             let mut proven = false;
             // What this run knows about the ISP's digital gain. See `Digital`.
             let mut digital = Digital::Unknown;
@@ -266,6 +309,35 @@ pub fn spawn(
                 std::thread::sleep(INTERVAL);
                 if mine.stopped() {
                     break;
+                }
+
+                // Replica (control.66): `[camera_ae]` live. A file that will not load keeps what
+                // is running, like every other live section.
+                config_ticks += 1;
+                if config_ticks >= CONFIG_TICKS
+                    && let Some(path) = config_path.as_deref()
+                {
+                    config_ticks = 0;
+                    let now = Some(robotd_params::config_stamp(path));
+                    if now != stamp {
+                        stamp = now;
+                        match robotd_params::Params::load(path, false) {
+                            Ok(params) if params.camera_ae != ae_config => {
+                                ae_config = params.camera_ae;
+                                ae.retune(limits, &ae_config);
+                                tracing::warn!(
+                                    shutter_max_lines = ae.ceilings().0,
+                                    digital_max = ae.ceilings().1,
+                                    "[camera_ae] changed, applying"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => tracing::warn!(
+                                error = %error,
+                                "[camera_ae]: the config will not load; keeping the running ceilings"
+                            ),
+                        }
+                    }
                 }
 
                 // Asked for, so what gets metered is a frame captured now rather than one left
@@ -565,6 +637,7 @@ mod tests {
         // gain moves off 1x until the soft cap is reached.
         let mut ae = Ae {
             limits: IMX219.exposure,
+            max_digital: MAX_DIGITAL,
             exposure: 4.0,
             analogue: 1.0,
             digital: 1.0,
@@ -645,6 +718,55 @@ mod tests {
     /// The bug this catches: `gain=256` is 1x, so it was dropped as a no-op, including the one
     /// step that takes the ISP back to 1x after a dark room put it up. The picture stays
     /// amplified and the loop, which believes it is not, spends the shutter making up for it.
+    #[test]
+    fn camera_ae_ceilings_apply_and_are_clamped_to_the_mode() {
+        use robotd_params::CameraAeParams;
+        // Replica default: a dark room drives the shutter to 1700 lines, not 1200.
+        let mut ae = Ae::starting_at(IMX219.exposure, 600, 1024);
+        ae.retune(IMX219.exposure, &CameraAeParams::default());
+        let mut last = None;
+        for _ in 0..80 {
+            if let Some(c) = ae.step(30.0) {
+                last = Some(c);
+            }
+        }
+        let at = last.expect("steps");
+        assert_eq!(at.exposure, 1700, "{at:?}");
+        assert_eq!(at.gain, 16 * 256);
+        // A ceiling past what the mode holds at 30 fps is clamped to it; a lower digital ceiling holds.
+        ae.retune(
+            IMX219.exposure,
+            &CameraAeParams {
+                max_exposure_lines: Some(3000),
+                max_digital_gain: 4.0,
+            },
+        );
+        assert_eq!(ae.ceilings(), (1760.0, 4.0));
+        for _ in 0..40 {
+            ae.step(30.0);
+        }
+        let at = ae.current();
+        assert_eq!(at.exposure, 1760);
+        assert!(at.gain <= 4 * 256, "{at:?}");
+        // Under the soft cap is lifted to it; the official 1200 is one value away.
+        ae.retune(
+            IMX219.exposure,
+            &CameraAeParams {
+                max_exposure_lines: Some(100),
+                ..CameraAeParams::default()
+            },
+        );
+        assert_eq!(ae.ceilings().0, 600.0);
+        ae.retune(
+            IMX219.exposure,
+            &CameraAeParams {
+                max_exposure_lines: Some(1200),
+                ..CameraAeParams::default()
+            },
+        );
+        assert_eq!(ae.ceilings().0, 1200.0);
+    }
+
     #[test]
     fn the_digital_gain_is_written_on_the_way_back_down() {
         assert!(

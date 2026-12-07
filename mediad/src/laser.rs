@@ -22,6 +22,14 @@
 //! Every answer carries the halo's colour, red share and contrast for the dot or the best
 //! candidate, passed or not, because those numbers are the whole of tuning it.
 //!
+//! **Green** (replica control.66; `color = "green"` or `"any"`). The same three tests
+//! with a green halo: a sample is green at V ≤ `green_v_max` and U ≤ `green_u_max`. Measured on
+//! the owner's green dots: right around the core the halo is cyan-green (U 124–155, V 42–53, where
+//! a red halo is V ≥ 160) and the core only reaches luma 230–242 (`green_core_y`), and the glow
+//! spreads far wider than a red dot's — so the contrast is median (U − V) of the halo against the
+//! ring beyond, not V, which the wider glow makes *lower* beyond. With `color = "red"` (the default)
+//! nothing here changes.
+//!
 //! **Features, not frames** (`architecture.md` §2.4): what leaves this module is a *direction* — a
 //! ray in the upright camera's cv2 frame, with the lens's intrinsics and the board's mount (a
 //! quarter turn on the Zero 3W, none on the beta boards) already undone. `robotd` turns that into a place on the floor with the head FK and odometry it
@@ -34,7 +42,7 @@
 //! `search_hz` until something is seen and `track_hz` while it is — so a tracker left on all day
 //! costs a few looks a second.
 
-use duck_ipc_proto::{LaserDetectParams, LaserDot};
+use duck_ipc_proto::{LaserColor, LaserDetectParams, LaserDot};
 use uyvy::Turn;
 
 /// Every other row and every other pixel. A dot at any distance worth walking to covers more than
@@ -161,33 +169,101 @@ pub struct Found {
     pub rejected: Option<&'static str>,
 }
 
+/// The colour a halo is judged as — replica (control.66). Red is the official detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hue {
+    Red,
+    Green,
+}
+
+impl Hue {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Green => "green",
+        }
+    }
+
+    /// Whether one halo sample is this colour.
+    #[inline]
+    fn is(self, u: u8, v: u8, p: &LaserDetectParams) -> bool {
+        match self {
+            Self::Red => v >= p.v_min && u <= p.u_max,
+            Self::Green => v <= p.green_v_max && u <= p.green_u_max,
+        }
+    }
+
+    /// Luma this colour's core must reach.
+    fn core_y(self, p: &LaserDetectParams) -> u8 {
+        match self {
+            Self::Red => p.core_y,
+            Self::Green => p.green_core_y,
+        }
+    }
+
+    fn min_contrast(self, p: &LaserDetectParams) -> u8 {
+        match self {
+            Self::Red => p.min_contrast,
+            Self::Green => p.green_min_contrast,
+        }
+    }
+}
+
+/// The colours `color` asks for, red first.
+fn hues(color: LaserColor) -> impl Iterator<Item = Hue> {
+    [(color.red(), Hue::Red), (color.green(), Hue::Green)]
+        .into_iter()
+        .filter_map(|(on, hue)| on.then_some(hue))
+}
+
+/// Luma a sample must reach to be part of a core: the lower of the asked colours' (with red only,
+/// exactly `core_y`, as before).
+fn mark_y(p: &LaserDetectParams) -> u8 {
+    hues(p.color)
+        .map(|hue| hue.core_y(p))
+        .min()
+        .unwrap_or(p.core_y)
+}
+
 /// What a candidate core's surroundings measured.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Halo {
     /// Median `[Y, U, V]` of the halo.
     pub yuv: [u8; 3],
-    /// Share of the halo that is red.
+    /// Share of the halo in the colour it was judged as (the wire's `red`).
     pub red: f64,
-    /// Median V of the halo minus median V of the ring beyond it.
+    /// Red: median V of the halo minus median V of the ring beyond it. Green: the same with
+    /// U − V in place of V.
     pub contrast: i32,
-    /// Quadrants around the core with any red in them, 0–4.
+    /// Quadrants around the core with any of that colour in them, 0–4.
     pub sides: u32,
+    /// The colour it was judged as.
+    pub hue: Hue,
 }
 
 impl Halo {
     fn verdict(&self, p: &LaserDetectParams) -> Option<&'static str> {
         // Sides before contrast: it is the test that is not a knob, so a near miss it rejects
         // reads as what it is rather than as a threshold to lower.
+        let green = self.hue == Hue::Green;
         if self.red < p.min_red {
-            Some("not red enough")
-        } else if self.sides < 4 {
-            Some(match self.sides {
-                0 => "red on no side",
-                1 => "red on 1 side",
-                2 => "red on 2 sides",
-                _ => "red on 3 sides",
+            Some(if green {
+                "not green enough"
+            } else {
+                "not red enough"
             })
-        } else if self.contrast < i32::from(p.min_contrast) {
+        } else if self.sides < 4 {
+            Some(match (green, self.sides) {
+                (false, 0) => "red on no side",
+                (false, 1) => "red on 1 side",
+                (false, 2) => "red on 2 sides",
+                (false, _) => "red on 3 sides",
+                (true, 0) => "green on no side",
+                (true, 1) => "green on 1 side",
+                (true, 2) => "green on 2 sides",
+                (true, _) => "green on 3 sides",
+            })
+        } else if self.contrast < i32::from(self.hue.min_contrast(p)) {
             Some("no contrast")
         } else {
             None
@@ -230,6 +306,8 @@ struct Core {
     y1: usize,
     sum_x: u64,
     sum_y: u64,
+    /// Its brightest sample's luma — which colours' cores it is bright enough for (replica).
+    peak: u8,
     /// Its samples — kept only while it is small enough to be a dot.
     cells: Vec<u32>,
 }
@@ -260,6 +338,7 @@ pub fn find(data: &[u8], width: usize, height: usize, p: &LaserDetectParams) -> 
         h: height.div_ceil(STEP),
     };
     let n = grid.w * grid.h;
+    let core_y = mark_y(p);
 
     // 0 not saturated, 1 saturated and not yet walked, 2 walked.
     let mut mark = vec![0u8; n];
@@ -270,7 +349,7 @@ pub fn find(data: &[u8], width: usize, height: usize, p: &LaserDetectParams) -> 
             .iter_mut()
             .zip(data[row..row + stride].as_chunks::<4>().0)
         {
-            if y0.max(y1) >= p.core_y {
+            if y0.max(y1) >= core_y {
                 *m = 1;
             }
         }
@@ -292,19 +371,21 @@ pub fn find(data: &[u8], width: usize, height: usize, p: &LaserDetectParams) -> 
             break;
         }
         measured += 1;
-        let halo = measure(&grid, &mark, &core, p);
         // The macropixel's centre is between its two pixels; the row is the sampled row.
         let cx = core.sum_x as f64 / f64::from(core.count) * 2.0 + 0.5;
         let cy = core.sum_y as f64 / f64::from(core.count) * STEP as f64;
-        match halo.verdict(p) {
-            None => {
-                if best.is_none_or(|(b, ..)| halo.red > b.red) {
-                    best = Some((halo, cx, cy, core.count));
+        // One halo per asked colour the core is bright enough for (red only: exactly one).
+        for halo in measure(&grid, &mark, &core, p) {
+            match halo.verdict(p) {
+                None => {
+                    if best.is_none_or(|(b, ..)| halo.red > b.red) {
+                        best = Some((halo, cx, cy, core.count));
+                    }
                 }
-            }
-            Some(why) => {
-                if near.is_none_or(|(b, ..)| halo.red > b.red) {
-                    near = Some((halo, cx, cy, core.count, why));
+                Some(why) => {
+                    if near.is_none_or(|(b, ..)| halo.red > b.red) {
+                        near = Some((halo, cx, cy, core.count, why));
+                    }
                 }
             }
         }
@@ -342,6 +423,7 @@ fn walk(mark: &mut [u8], grid: &Grid, start: usize, keep: usize, stack: &mut Vec
         y1: 0,
         sum_x: 0,
         sum_y: 0,
+        peak: 0,
         cells: Vec::new(),
     };
     stack.clear();
@@ -356,6 +438,7 @@ fn walk(mark: &mut [u8], grid: &Grid, start: usize, keep: usize, stack: &mut Vec
         core.y1 = core.y1.max(y);
         core.sum_x += x as u64;
         core.sum_y += y as u64;
+        core.peak = core.peak.max(grid.at(x, y).0);
         if core.cells.len() <= keep {
             core.cells.push(i);
         }
@@ -393,7 +476,8 @@ fn red_near(grid: &Grid, mark: &[u8], core: &Core, p: &LaserDetectParams) -> boo
                 return false;
             }
             let (_, u, v) = grid.at(gx, gy);
-            v >= p.v_min && u <= p.u_max
+            // Replica: any asked colour (red only: exactly the official test).
+            hues(p.color).any(|hue| hue.is(u, v, p))
         })
     })
 }
@@ -403,7 +487,7 @@ fn red_near(grid: &Grid, mark: &[u8], core: &Core, p: &LaserDetectParams) -> boo
 /// Distances are Chebyshev, in samples, to the nearest sample of the core — so the halo follows
 /// the core's shape: a dot smeared into a streak by a moving hand still has its red right along
 /// it, which a ring drawn around the bounding box would mostly miss.
-fn measure(grid: &Grid, mark: &[u8], core: &Core, p: &LaserDetectParams) -> Halo {
+fn measure(grid: &Grid, mark: &[u8], core: &Core, p: &LaserDetectParams) -> Vec<Halo> {
     let x0 = core.x0.saturating_sub(BEYOND);
     let y0 = core.y0.saturating_sub(BEYOND);
     let x1 = (core.x1 + BEYOND).min(grid.w - 1);
@@ -451,6 +535,11 @@ fn measure(grid: &Grid, mark: &[u8], core: &Core, p: &LaserDetectParams) -> Halo
     let (cx2, cy2) = (core.x0 + core.x1, core.y0 + core.y1);
     let (mut hy, mut hu, mut hv, mut out_v) = ([0u32; 256], [0u32; 256], [0u32; 256], [0u32; 256]);
     let (mut halo_n, mut red_n, mut sides) = (0u32, 0u32, 0u8);
+    // Replica (control.66): the same for green, with U − V (offset by 255) for the contrast.
+    let (mut halo_g, mut out_g) = (vec![0u32; 511], vec![0u32; 511]);
+    let (mut green_n, mut green_sides) = (0u32, 0u8);
+    let green = p.color.green() && core.peak >= p.green_core_y;
+    let red = p.color.red() && core.peak >= p.core_y;
     for ly in 0..lh {
         for lx in 0..lw {
             let d = usize::from(dist[ly * lw + lx]);
@@ -465,41 +554,74 @@ fn measure(grid: &Grid, mark: &[u8], core: &Core, p: &LaserDetectParams) -> Halo
                 hy[usize::from(y)] += 1;
                 hu[usize::from(u)] += 1;
                 hv[usize::from(v)] += 1;
-                if v >= p.v_min && u <= p.u_max {
+                let q = usize::from(2 * gy < cy2) * 2 + usize::from(2 * gx < cx2);
+                if Hue::Red.is(u, v, p) {
                     red_n += 1;
-                    let q = usize::from(2 * gy < cy2) * 2 + usize::from(2 * gx < cx2);
                     sides |= 1 << q;
+                }
+                if green {
+                    halo_g[usize::from(u) + 255 - usize::from(v)] += 1;
+                    if Hue::Green.is(u, v, p) {
+                        green_n += 1;
+                        green_sides |= 1 << q;
+                    }
                 }
             } else if d > HALO + 2 && d <= BEYOND {
                 out_v[usize::from(v)] += 1;
+                if green {
+                    out_g[usize::from(u) + 255 - usize::from(v)] += 1;
+                }
             }
         }
     }
-    let median = |h: &[u32; 256]| -> Option<u8> {
+    let median = |h: &[u32]| -> Option<usize> {
         let total: u32 = h.iter().sum();
         if total == 0 {
             return None;
         }
         let mut seen = 0;
-        h.iter()
-            .position(|&c| {
-                seen += c;
-                seen * 2 >= total
-            })
-            .map(|i| i as u8)
+        h.iter().position(|&c| {
+            seen += c;
+            seen * 2 >= total
+        })
     };
-    let halo_v = median(&hv).unwrap_or(128);
-    Halo {
-        yuv: [median(&hy).unwrap_or(0), median(&hu).unwrap_or(128), halo_v],
-        red: if halo_n == 0 {
+    let share = |n: u32| {
+        if halo_n == 0 {
             0.0
         } else {
-            f64::from(red_n) / f64::from(halo_n)
-        },
-        // A core with nothing beyond it in the frame has no surroundings to stand out from.
-        contrast: median(&out_v).map_or(0, |o| i32::from(halo_v) - i32::from(o)),
-        sides: sides.count_ones(),
+            f64::from(n) / f64::from(halo_n)
+        }
+    };
+    let halo_v = median(&hv).unwrap_or(128);
+    let yuv = [
+        median(&hy).unwrap_or(0) as u8,
+        median(&hu).unwrap_or(128) as u8,
+        halo_v as u8,
+    ];
+    let mut halos = Vec::with_capacity(2);
+    if red {
+        halos.push(Halo {
+            yuv,
+            red: share(red_n),
+            // A core with nothing beyond it in the frame has no surroundings to stand out from.
+            contrast: median(&out_v).map_or(0, |o| halo_v as i32 - o as i32),
+            sides: sides.count_ones(),
+            hue: Hue::Red,
+        });
     }
+    if green {
+        halos.push(Halo {
+            yuv,
+            red: share(green_n),
+            contrast: match (median(&halo_g), median(&out_g)) {
+                (Some(h), Some(o)) => h as i32 - o as i32,
+                _ => 0,
+            },
+            sides: green_sides.count_ones(),
+            hue: Hue::Green,
+        });
+    }
+    halos
 }
 
 /// [`find`]'s answer, as the wire carries it.
@@ -529,6 +651,11 @@ pub fn dot(
         red: found.halo.map(|h| (h.red * 100.0).round() / 100.0),
         contrast: found.halo.map(|h| h.contrast),
         rejected: found.rejected.map(str::to_owned),
+        // Only for green: a red dot's answer stays the bytes it always was (absent means red).
+        color: found
+            .halo
+            .filter(|h| h.hue == Hue::Green)
+            .map(|h| h.hue.as_str().to_owned()),
         hz,
         took_ms,
     }
@@ -928,6 +1055,136 @@ mod tests {
         assert!(found.at.is_some(), "{found:?}");
     }
 
+    // ---- Replica (control.66): green ---------------------------------------------------------
+
+    /// A green dot as the owner's frames show one, scaled down: a core that only reaches luma
+    /// ~240 (it is cyan-white, not clipped), a halo that is cyan-green — V far below grey, U a bit
+    /// above it — and a floor beyond.
+    const GREEN_CORE: [u8; 3] = [240, 135, 70];
+    const HALO_GREEN: [u8; 3] = [195, 142, 46];
+
+    fn green(color: LaserColor) -> LaserDetectParams {
+        LaserDetectParams {
+            color,
+            ..LaserDetectParams::default()
+        }
+    }
+
+    fn green_dot_at(data: &mut [u8], w: usize, cx: usize, cy: usize, size: usize, ring: usize) {
+        paint(data, w, cx, cy, size + 2 * ring, HALO_GREEN);
+        paint(data, w, cx, cy, size, GREEN_CORE);
+    }
+
+    #[test]
+    fn a_green_dot_is_a_dot_when_green_is_asked_for() {
+        let (w, h) = (320, 240);
+        let mut frame = floor(w, h);
+        green_dot_at(&mut frame, w, 200, 60, 8, 4);
+        for color in [LaserColor::Green, LaserColor::Any] {
+            let found = find(&frame, w, h, &green(color));
+            let [x, y] = found.at.expect("the green dot");
+            assert!((x - 200.0).abs() < 2.0 && (y - 60.0).abs() < 2.0, "{x},{y}");
+            let halo = found.halo.unwrap();
+            assert_eq!((halo.hue, halo.sides), (Hue::Green, 4), "{color:?}");
+            assert!(halo.red > 0.5 && halo.contrast > 20, "{halo:?}");
+            let dot = dot(&found, &geometry(Turn::Right), w, h, 15.0, 1.0);
+            assert_eq!(dot.color.as_deref(), Some("green"));
+        }
+        // Red, the default, does not see it at all — not even as a near miss.
+        let found = find(&frame, w, h, &LaserDetectParams::default());
+        assert_eq!((found.at, found.candidate), (None, None));
+    }
+
+    /// Red keeps working the way it did under `green` = no and `any` = yes, and a red dot's answer
+    /// carries no colour (absent means red, as from an older `mediad`).
+    #[test]
+    fn a_red_dot_under_each_colour() {
+        let (w, h) = (320, 240);
+        let mut frame = floor(w, h);
+        dot_at(&mut frame, w, 200, 60, 8, 4);
+        let red = find(&frame, w, h, &LaserDetectParams::default());
+        let any = find(&frame, w, h, &green(LaserColor::Any));
+        assert_eq!(red.at, any.at);
+        assert_eq!(red.halo, any.halo);
+        assert_eq!(
+            dot(&any, &geometry(Turn::Right), w, h, 15.0, 1.0).color,
+            None
+        );
+        let only_green = find(&frame, w, h, &green(LaserColor::Green));
+        assert_eq!(only_green.at, None);
+        // Both in one frame under `any`: both pass; the one with the larger share is the dot.
+        green_dot_at(&mut frame, w, 80, 180, 8, 4);
+        assert!(find(&frame, w, h, &green(LaserColor::Any)).at.is_some());
+    }
+
+    /// A glint on a green object: green all round, but so is everything beyond — no contrast.
+    #[test]
+    fn a_glint_on_a_green_object_is_not_a_dot() {
+        let (w, h) = (320, 240);
+        let mut frame = floor(w, h);
+        paint(&mut frame, w, 160, 120, 80, [150, 100, 60]);
+        paint(&mut frame, w, 160, 120, 8, CORE);
+        let found = find(&frame, w, h, &green(LaserColor::Green));
+        assert_eq!(found.at, None);
+        assert_eq!(found.rejected, Some("no contrast"));
+    }
+
+    /// A green fringe along one side of something white — a green object's edge next to a white
+    /// one, or a lens fringe — is green on one side only.
+    #[test]
+    fn green_along_one_side_of_white_is_not_a_dot() {
+        let (w, h) = (320, 240);
+        let mut frame = floor(w, h);
+        paint(&mut frame, w, 160, 106, 24, HALO_GREEN);
+        paint(&mut frame, w, 160, 100, 24, CORE);
+        let found = find(&frame, w, h, &green(LaserColor::Any));
+        assert_eq!(found.at, None);
+        assert!(
+            found
+                .rejected
+                .is_some_and(|why| why.starts_with("green on")),
+            "{found:?}"
+        );
+    }
+
+    /// A core that is not bright enough for green is not a candidate; the default `green_core_y`
+    /// is what lets a real green dot's 230–242 core in.
+    #[test]
+    fn a_dim_green_core_is_not_judged() {
+        let (w, h) = (320, 240);
+        let mut frame = floor(w, h);
+        paint(&mut frame, w, 200, 60, 16, HALO_GREEN);
+        paint(&mut frame, w, 200, 60, 8, [220, 135, 70]);
+        assert_eq!(
+            find(&frame, w, h, &green(LaserColor::Green)).candidate,
+            None
+        );
+    }
+
+    /// The wire: a red request is the bytes an older `mediad` takes (no `color`, no green keys),
+    /// a green one names its colour, and an older `robotd`'s request (no `color`) is red.
+    #[test]
+    fn the_request_stays_compatible() {
+        let red = serde_json::to_value(LaserDetectParams::default()).unwrap();
+        for key in [
+            "color",
+            "green_core_y",
+            "green_v_max",
+            "green_u_max",
+            "green_min_contrast",
+        ] {
+            assert!(red.get(key).is_none(), "{key} in {red}");
+        }
+        let request = serde_json::to_value(green(LaserColor::Green)).unwrap();
+        assert_eq!(request["color"], "green");
+        let old: LaserDetectParams = serde_json::from_value(red).unwrap();
+        assert_eq!(old.color, LaserColor::Red);
+        let any: LaserDetectParams =
+            serde_json::from_str(r#"{"color":"any","green_v_max":90}"#).unwrap();
+        assert_eq!((any.color, any.green_v_max), (LaserColor::Any, 90));
+        assert!(serde_json::from_str::<LaserDetectParams>(r#"{"color":"blue"}"#).is_err());
+    }
+
     /// **The tuning harness.** Runs the detector over raw frames saved by `robotctl frame`
     /// (1280×720 UYVY, as a face-board delivers them) and prints each verdict — so a threshold can
     /// be tried against a room's worth of captures, dots and decoys, in a second:
@@ -947,13 +1204,41 @@ mod tests {
         for path in paths {
             let data = std::fs::read(&path).unwrap();
             let started = std::time::Instant::now();
-            let found = find(&data, w, h, &LaserDetectParams::default());
+            // `LASER_COLOR=green|any` tries the replica green detector over the same frames.
+            let color = match std::env::var("LASER_COLOR").as_deref() {
+                Ok("green") => LaserColor::Green,
+                Ok("any") => LaserColor::Any,
+                _ => LaserColor::Red,
+            };
+            let found = find(
+                &data,
+                w,
+                h,
+                &LaserDetectParams {
+                    color,
+                    // `LASER_V_MIN=0` replays the red-mode hotfix tried on duck-3369 (2026-12-05).
+                    v_min: std::env::var("LASER_V_MIN")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(LaserDetectParams::default().v_min),
+                    ..LaserDetectParams::default()
+                },
+            );
             let ms = started.elapsed().as_secs_f64() * 1e3;
             let name = path.file_stem().unwrap().to_string_lossy();
             let at = found.at.or(found.candidate).unwrap_or_default();
             let halo = found
                 .halo
-                .map(|h| format!("red={:.2} {:+3} sides={}", h.red, h.contrast, h.sides))
+                .map(|h| {
+                    format!(
+                        "{}={:.2} {:+3} sides={} yuv={:?}",
+                        h.hue.as_str(),
+                        h.red,
+                        h.contrast,
+                        h.sides,
+                        h.yuv
+                    )
+                })
                 .unwrap_or_default();
             let verdict = if found.at.is_some() {
                 "DOT"

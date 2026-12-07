@@ -212,7 +212,20 @@ fn load(path: &Path, at: u64) -> Option<Vetbook> {
     };
     match serde_json::from_slice(&bytes) {
         Ok(book) => Some(book),
+        // Replica (control.66): a book a NaN reached was written with `null` where a number
+        // belongs, and every field is `#[serde(default)]` — so the same book with those members
+        // left out is the book, less the poisoned counts. Read that rather than set the whole
+        // record aside; what was dropped is logged.
         Err(e) => {
+            if let Some((book, dropped)) = without_nulls(&bytes) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    dropped = %dropped.join(", "),
+                    "vet book: numbers that were not numbers (saved as null) left out; the rest is kept"
+                );
+                return Some(book);
+            }
             let aside = path.with_extension(format!("json.unreadable-{at}"));
             let moved = std::fs::rename(path, &aside);
             tracing::error!(
@@ -225,6 +238,41 @@ fn load(path: &Path, at: u64) -> Option<Vetbook> {
             None
         }
     }
+}
+
+/// The book in `bytes` with every `null` member of an object left out, and where each one was —
+/// `None` when that still does not read, or when there was no `null` to leave out.
+fn without_nulls(bytes: &[u8]) -> Option<(Vetbook, Vec<String>)> {
+    fn strip(value: &mut serde_json::Value, at: &str, dropped: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.retain(|key, member| {
+                    let keep = !member.is_null();
+                    if !keep {
+                        dropped.push(format!("{at}/{key}"));
+                    }
+                    keep
+                });
+                for (key, member) in map.iter_mut() {
+                    strip(member, &format!("{at}/{key}"), dropped);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (index, item) in items.iter_mut().enumerate() {
+                    strip(item, &format!("{at}/{index}"), dropped);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let mut dropped = Vec::new();
+    strip(&mut value, "", &mut dropped);
+    if dropped.is_empty() {
+        return None;
+    }
+    let book = serde_json::from_value(value).ok()?;
+    Some((book, dropped))
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -471,13 +519,17 @@ impl Tracker {
             && walking
         {
             let step = (pos[0] - was[0]).hypot(pos[1] - was[1]);
+            // The same rule for odometry: a NaN step is not ground covered (replica control.66).
+            let step = if step.is_finite() { step } else { 0.0 };
             life.distance_m += step;
             self.streak_m += step;
             self.speed_window_m += step;
             self.rec.walk_streak_m = self.rec.walk_streak_m.max(self.streak_m);
             let turn = (yaw - was_yaw + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
                 - std::f64::consts::PI;
-            life.turned_rad += turn.abs();
+            if turn.is_finite() {
+                life.turned_rad += turn.abs();
+            }
         }
         self.odom = Some(f.odom);
 
@@ -511,13 +563,24 @@ impl Tracker {
                     self.tilt_now = 0.0;
                     self.tilt_ticks = 0;
                 }
+                // Replica (control.66): only finite readings wear a joint. The Feetech backend
+                // reports a joint it has no calibration for as NaN position, and every current as
+                // NaN until its units are verified (`duck_control::feetech`); one NaN added here
+                // stayed in the sum for good, was saved as `null`, and the next start could not read
+                // the book back ("invalid type: null, expected f64") — set aside on every boot.
                 if let Some(was) = self.positions {
                     for (joint, wear) in self.wear.iter_mut().enumerate() {
-                        wear.travel_rad += (sensors.positions[joint] - was[joint]).abs();
+                        let step = (sensors.positions[joint] - was[joint]).abs();
+                        if step.is_finite() {
+                            wear.travel_rad += step;
+                        }
                     }
                 }
                 for (joint, wear) in self.wear.iter_mut().enumerate() {
-                    wear.charge_as += sensors.currents_ma[joint].abs() / 1000.0 * dt;
+                    let charge = sensors.currents_ma[joint].abs() / 1000.0 * dt;
+                    if charge.is_finite() {
+                        wear.charge_as += charge;
+                    }
                 }
                 self.positions = Some(sensors.positions);
             }
@@ -989,6 +1052,88 @@ mod tests {
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().contains("unreadable"));
         assert!(aside);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// duck-3369, 2026-12-05: `vet book: unreadable; set aside … invalid type: null, expected f64`
+    /// on every start. The Feetech backend reports currents as NaN until their units are verified
+    /// (and an uncalibrated joint's position as NaN); summed into the wear, saved as `null`.
+    #[test]
+    fn nan_readings_do_not_poison_the_wear_and_the_book_reads_back() {
+        let path = scratch();
+        let book = Book::open(Some(path.clone()), "0.23.2");
+        let mut t = Tracker::default();
+        let mut s = Sensors::default();
+        s.currents_ma = [f64::NAN; NUM_JOINTS];
+        s.positions[3] = f64::NAN;
+        let mut f = facts("walk", Some(&s));
+        f.odom = ([f64::NAN, 0.0, 0.0], f64::NAN);
+        t.tick(&f);
+        s.positions[2] = 0.25;
+        let mut f = facts("walk", Some(&s));
+        f.odom = ([f64::NAN, 0.0, 0.0], f64::NAN);
+        t.tick(&f);
+        assert!((t.wear[2].travel_rad - 0.25).abs() < 1e-9);
+        assert_eq!(t.wear[3].travel_rad, 0.0);
+        assert!(t.wear.iter().all(|w| w.charge_as == 0.0));
+        assert!(t.life.distance_m.is_finite() && t.life.turned_rad.is_finite());
+        t.handoff(&book, 7.9, true);
+        book.save();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for motor in saved["motors"].as_array().unwrap() {
+            for field in ["travel_rad", "charge_as", "torqued_s", "hottest_c", "hot_s"] {
+                assert!(motor["wear"][field].is_number(), "{field}: {motor}");
+            }
+        }
+        for field in ["distance_m", "turned_rad", "powered_s"] {
+            assert!(saved["life"][field].is_number(), "{field}");
+        }
+        drop(book);
+        let book = Book::open(Some(path.clone()), "0.23.2");
+        assert_eq!(book.snapshot().life.starts, 2, "read back, not set aside");
+        let aside = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains("unreadable"));
+        assert!(!aside);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A book an older build already wrote with `null` in it keeps everything else.
+    #[test]
+    fn a_book_with_nulls_keeps_the_rest() {
+        let path = scratch();
+        let book = Book::open(Some(path.clone()), "0.23.2");
+        let mut t = Tracker::default();
+        let mut s = Sensors::default();
+        t.tick(&facts("walk", Some(&s)));
+        s.positions[2] = 0.5;
+        t.tick(&facts("walk", Some(&s)));
+        t.handoff(&book, 7.9, true);
+        book.save();
+        drop(book);
+        // What the old build saved: one joint's charge NaN, written as null.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["motors"][2]["wear"]["charge_as"] = serde_json::Value::Null;
+        value["life"]["distance_m"] = serde_json::Value::Null;
+        std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        let book = Book::open(Some(path.clone()), "0.23.2");
+        let b = book.snapshot();
+        assert_eq!(b.life.starts, 2, "the old starts are kept");
+        assert!((b.motors[2].wear.travel_rad - 0.5).abs() < 1e-9);
+        assert_eq!(b.motors[2].wear.charge_as, 0.0);
+        let aside = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains("unreadable"));
+        assert!(!aside);
+        // And it saves clean.
+        book.save();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved["motors"][2]["wear"]["charge_as"].is_number());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

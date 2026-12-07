@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 
 /// The replica's identity for this daemon: what `robotd deployment-info` and every Feetech
 /// `robot.busStatus` report carry as `build`, and what Studio checks an installed binary against.
-pub const BUILD: &str = "replica-0232-feetech-control.62";
+pub const BUILD: &str = "replica-0232-feetech-control.66";
 const MAX_PENDING: usize = 16;
 const POSITION_TOLERANCE: u16 = 8;
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -2089,8 +2089,7 @@ mod tests {
         state.commissioning.store(true, Ordering::Relaxed);
         let report = typed_report();
         let mut expected = serde_json::to_value(&report).unwrap();
-        expected["control_features"] =
-            json!({"laser_track": true, "follow": true, "autonomous": true});
+        expected["control_features"] = json!({"laser_track": true, "follow": true, "autonomous": true, "quiet_defaults": true, "skill_feetech_p": true, "live_play": true, "laser_color": true, "camera_ae": true});
         state.bus_snapshot.store(Some(Arc::new(report)));
         let line = crate::tests::ipc_response(
             state,
@@ -2099,7 +2098,7 @@ mod tests {
         .await;
         let reply: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply["result"], expected);
-        assert_eq!(reply["result"]["build"], "replica-0232-feetech-control.62");
+        assert_eq!(reply["result"]["build"], "replica-0232-feetech-control.66");
     }
 
     fn typed_report() -> Status {
