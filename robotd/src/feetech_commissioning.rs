@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 
 /// The replica's identity for this daemon: what `robotd deployment-info` and every Feetech
 /// `robot.busStatus` report carry as `build`, and what Studio checks an installed binary against.
-pub const BUILD: &str = "replica-0232-feetech-control.66";
+pub const BUILD: &str = "replica-0232-feetech-control.68";
 const MAX_PENDING: usize = 16;
 const POSITION_TOLERANCE: u16 = 8;
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -2098,7 +2098,7 @@ mod tests {
         .await;
         let reply: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply["result"], expected);
-        assert_eq!(reply["result"]["build"], "replica-0232-feetech-control.66");
+        assert_eq!(reply["result"]["build"], "replica-0232-feetech-control.68");
     }
 
     fn typed_report() -> Status {

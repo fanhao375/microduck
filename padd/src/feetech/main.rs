@@ -24,6 +24,12 @@
 //! `robot.do` calls, and the button that powers a robot off is the one binding worth not being
 //! able to lose to a config edit.
 //!
+//! **Replica (control.68):** every key but Start and Select is now the user's
+//! `pad-keys.json` (Studio's 「按键设置」), with combos and stick assignments — `src/keymap.rs`. With
+//! no such file the mapping is the one above, `[pad]` included, plus the two replica motions on
+//! D-pad left (handstand) and L3 (hop_stable); R3 is free. Start and Select stay hard-wired here
+//! whatever the file says.
+//!
 //! This daemon still knows nothing about what a skill *is*. It reads which button went down,
 //! looks up the name beside it, and sends that name; `robotd` decides whether the robot has such
 //! a thing and answers with the list it does have when it does not.
@@ -113,6 +119,7 @@ use duck_ipc_proto as proto;
 use gilrs::{Axis, Button, Gilrs};
 mod autonomy;
 mod input_settings;
+mod keymap;
 mod loss;
 mod mapping;
 mod mapping_control;
@@ -343,10 +350,15 @@ impl SelectButton {
 /// Three seconds, longer than the shutdown hold, and the prototype's number. D-pad up is a
 /// direction anybody might lean on for a moment while driving; the mode switch takes the robot
 /// home and reloads its policies, so it has to be a hold nobody performs by accident.
+/// (control.68: the holds run in `keymap` — `WALK_ROLLER_HOLD` / `ROLLER_ACTION_HOLD`, the
+/// same numbers; these stay for the tests of `held_once`.)
+#[cfg_attr(not(test), allow(dead_code))]
 const MODE_HOLD: Duration = Duration::from_secs(3);
+#[cfg_attr(not(test), allow(dead_code))]
 const ROLLER_ACTION_HOLD: Duration = Duration::from_secs(2);
 
 /// One deliberate hold, never inherited across release or a pad session reset.
+#[cfg_attr(not(test), allow(dead_code))]
 fn held_once(
     pressed: bool,
     trusted: bool,
@@ -415,6 +427,42 @@ fn preferred_pad<I: Copy>(pads: impl Iterator<Item = (I, Option<u8>)>) -> Option
     selected
 }
 
+/// The key settings' name of a digital button (`keymap::KEYS` index). The triggers are read as
+/// values (`keymap::Engine` turns them into keys); Start, Select and Home are never bindable.
+fn key_of_button(button: Button) -> Option<keymap::Key> {
+    keymap::key_index(match button {
+        Button::South => "south",
+        Button::East => "east",
+        Button::West => "west",
+        Button::North => "north",
+        Button::LeftTrigger => "lb",
+        Button::RightTrigger => "rb",
+        Button::DPadUp => "du",
+        Button::DPadDown => "dd",
+        Button::DPadLeft => "dl",
+        Button::DPadRight => "dr",
+        Button::LeftThumb => "l3",
+        Button::RightThumb => "r3",
+        _ => return None,
+    })
+}
+
+const KEY_BUTTONS: [Button; 12] = [
+    Button::South,
+    Button::East,
+    Button::West,
+    Button::North,
+    Button::LeftTrigger,
+    Button::RightTrigger,
+    Button::DPadUp,
+    Button::DPadDown,
+    Button::DPadLeft,
+    Button::DPadRight,
+    Button::LeftThumb,
+    Button::RightThumb,
+];
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn skill_button(button: Button) -> Option<&'static str> {
     match button {
         Button::South => Some("a"),
@@ -426,6 +474,7 @@ fn skill_button(button: Button) -> Option<&'static str> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn skill_call(bindings: &robotd_params::PadBindings, button: &str) -> Option<proto::Call> {
     let skill = bindings.skill(button)?;
     (!skill.is_empty()).then(|| {
@@ -450,7 +499,7 @@ enum PadImuHead {
     Holding,
 }
 
-const CONTROL_BUTTONS: [Button; 13] = [
+const CONTROL_BUTTONS: [Button; 14] = [
     Button::Start,
     Button::Select,
     Button::West,
@@ -464,6 +513,7 @@ const CONTROL_BUTTONS: [Button; 13] = [
     Button::DPadDown,
     Button::DPadRight,
     Button::LeftThumb,
+    Button::RightThumb,
 ];
 
 fn button_mask(button: Button) -> u16 {
@@ -481,6 +531,7 @@ fn button_mask(button: Button) -> u16 {
         Button::DPadDown => 1 << 9,
         Button::DPadRight => 1 << 10,
         Button::LeftThumb => 1 << 12,
+        Button::RightThumb => 1 << 13,
         _ => 0,
     }
 }
@@ -568,6 +619,10 @@ struct PadInput {
     up: bool,
     pose_reset_pending: bool,
     buttons: ReleaseGate,
+    /// The key settings' engine (modifier holds, trigger keys, hold timers) and whether it still
+    /// has to take this session's trigger baseline.
+    keys: keymap::Engine,
+    keys_fresh: bool,
 }
 
 impl Default for PadInput {
@@ -585,6 +640,8 @@ impl Default for PadInput {
             up: false,
             pose_reset_pending: false,
             buttons: ReleaseGate::default(),
+            keys: keymap::Engine::default(),
+            keys_fresh: true,
         }
     }
 }
@@ -604,6 +661,8 @@ impl PadInput {
         self.prev_rt = 0.0;
         self.prev_lt = 0.0;
         self.up = false;
+        self.keys = keymap::Engine::default();
+        self.keys_fresh = true;
     }
 }
 
@@ -643,7 +702,9 @@ fn head_from_pad(relative: [f32; 4], gain: f64, max_head: f64) -> proto::HeadPar
     }
 }
 
-/// The preserved stick mapping, shared by Gilrs and UDP input and tested at the intent boundary.
+/// The preserved stick mapping, shared by Gilrs and UDP input and tested at the intent boundary:
+/// the factory key settings' sticks, which are today's.
+#[cfg_attr(not(test), allow(dead_code))]
 fn stick_frame(
     frame: &mut Vec<proto::Call>,
     mode: Mode,
@@ -652,32 +713,62 @@ fn stick_frame(
     limits: input_settings::Settings,
     axes: [f64; 4],
 ) {
+    stick_frame_keys(
+        frame,
+        mode,
+        roller,
+        args,
+        limits,
+        axes,
+        &keymap::Config::factory(),
+        false,
+    );
+}
+
+/// The sticks under the key settings (control.68). In drive mode each axis does what its
+/// assignment says (inverted and scaled as set; the 慢速档 halves the walk); head and body-pose
+/// mode keep their fixed layout on the physical axes, as before.
+#[allow(clippy::too_many_arguments)]
+fn stick_frame_keys(
+    frame: &mut Vec<proto::Call>,
+    mode: Mode,
+    roller: bool,
+    args: &Args,
+    limits: input_settings::Settings,
+    axes: [f64; 4],
+    keys: &keymap::Config,
+    slow: bool,
+) {
     let [left_x, left_y, right_x, right_y] = axes;
+    let d = keymap::drive(keys, axes);
+    let walk = if slow { keymap::SLOW_FACTOR } else { 1.0 };
     frame.clear();
     match mode {
         Mode::Drive if roller => frame.push(proto::Call::RobotMove(proto::MoveParams {
             // The prototype's roller shaping: push harder than you can brake, no
             // strafe, heading capped independently of the walking limits.
-            vx: left_y
-                * if left_y >= 0.0 {
+            vx: d.walk_x
+                * if d.walk_x >= 0.0 {
                     ROLLER_PUSH
                 } else {
                     ROLLER_BRAKE
-                },
+                }
+                * walk,
             vy: 0.0,
-            vyaw: -right_x * ROLLER_YAW,
+            vyaw: -d.walk_yaw * ROLLER_YAW * walk,
         })),
         Mode::Drive => frame.push(proto::Call::RobotMove(proto::MoveParams {
-            vx: left_y
-                * if left_y >= 0.0 {
+            vx: d.walk_x
+                * if d.walk_x >= 0.0 {
                     args.max_linear
                 } else {
                     args.max_linear_backward
-                },
+                }
+                * walk,
             // `vy` is positive to the left; stick-left reads negative on every pad
             // gilrs normalises.
-            vy: -left_x * args.max_linear,
-            vyaw: -right_x * args.max_angular,
+            vy: -d.walk_y * args.max_linear * walk,
+            vyaw: -d.walk_yaw * args.max_angular * walk,
         })),
         Mode::Head => {
             // The body must not keep its last velocity while the sticks are posing the
@@ -714,6 +805,16 @@ fn stick_frame(
                 active: true,
             }));
         }
+    }
+    // An axis set to drive the head while walking: the head follows it, the same signs as head mode.
+    if mode == Mode::Drive && (d.head_pitch.is_some() || d.head_yaw.is_some()) {
+        frame.push(proto::Call::RobotHead(proto::HeadParams {
+            neck_pitch: 0.0,
+            head_pitch: -d.head_pitch.unwrap_or(0.0) * limits.head_rad,
+            head_yaw: -d.head_yaw.unwrap_or(0.0) * limits.head_rad,
+            head_roll: 0.0,
+            alpha: None,
+        }));
     }
 }
 
@@ -1028,6 +1129,30 @@ fn main() -> std::process::ExitCode {
     let mut edges: Vec<PadEdge> = Vec::new();
 
     let mut input_limits = live_input_limits(&args);
+
+    // The key settings (control.68), beside `pad-settings.json`, with their read-back and
+    // Studio's toggle requests beside the tap socket (`/run/padd/`). A missing or bad file is
+    // today's mapping; the read-back says which.
+    let keys_path = key_settings_path(&args);
+    let keys_state_path = args.tap_socket.with_file_name(keymap::STATE_NAME);
+    let requests_path = args.tap_socket.with_file_name(keymap::REQUESTS_NAME);
+    let (mut keys_cfg, mut keys_source, mut keys_error) = keymap::load(&keys_path, &bindings);
+    let mut keys_at = config_mtime(&keys_path);
+    let mut keys_force = false;
+    let mut key_test_on = false;
+    #[allow(unused_mut)]
+    let mut key_test_until: Option<Instant> = None;
+    let mut requests = keymap::Requests::default();
+    let mut beeps: Vec<Instant> = Vec::new();
+    log_keys(&keys_path, keys_source, keys_error.as_deref());
+    publish_keys(
+        &keys_state_path,
+        &keys_path,
+        &keys_cfg,
+        keys_source,
+        keys_error.as_deref(),
+        false,
+    );
     loop {
         let tick = Instant::now();
         input_limits.poll(tick);
@@ -1048,6 +1173,31 @@ fn main() -> std::process::ExitCode {
                 ) {
                     takeover.set_params(autonomous_cfg.clone());
                     tracing::warn!("button bindings reloaded");
+                    // With no key settings file the five skill keys follow `[pad]`.
+                    keys_force = true;
+                }
+            }
+            let now = config_mtime(&keys_path);
+            if now != keys_at || keys_force {
+                keys_at = now;
+                keys_force = false;
+                let (cfg, source, error) = keymap::load(&keys_path, &bindings);
+                if (&cfg, source, &error) != (&keys_cfg, keys_source, &keys_error) {
+                    keys_cfg = cfg;
+                    keys_source = source;
+                    keys_error = error;
+                    // A new table: nothing held carries over into it.
+                    input.keys = keymap::Engine::default();
+                    input.keys_fresh = true;
+                    log_keys(&keys_path, keys_source, keys_error.as_deref());
+                    publish_keys(
+                        &keys_state_path,
+                        &keys_path,
+                        &keys_cfg,
+                        keys_source,
+                        keys_error.as_deref(),
+                        key_test_on,
+                    );
                 }
             }
             // The duck on its own: while it is on, the pad keeps quiet until touched.
@@ -1180,6 +1330,15 @@ fn main() -> std::process::ExitCode {
                     let Some(pending) = remapping.next() else {
                         break;
                     };
+                    // 按键测试's lease (control.68) rides on the same private socket.
+                    if pending.request.get("op").and_then(|v| v.as_str()) == Some("key_test") {
+                        let _ = pending.reply.try_send(key_test_request(
+                            &pending.request,
+                            &mut key_test_until,
+                            Instant::now(),
+                        ));
+                        continue;
+                    }
                     let candidate = remapping.engine.requires_stopped_proof(&pending.request);
                     if candidate && proved {
                         let _=pending.reply.try_send(serde_json::json!({"ok":false,"version":1,"code":"busy","error":"robot stopped proof is busy; retry"}));
@@ -1229,13 +1388,14 @@ fn main() -> std::process::ExitCode {
         let mut toggle_enable = false;
         let mut toggle_head = false;
         let mut toggle_body = false;
-        // Which bindable buttons went down this tick, by their config name. A list rather than
-        // a flag apiece, because what each one runs is config now and this loop no longer knows.
-        let mut pressed: Vec<&'static str> = Vec::new();
+        // Which `robot.do` skills the key settings fired this tick, in order.
+        let mut pressed: Vec<String> = Vec::new();
         let mut relax = false;
         let mut select_released = false;
         let mut reboot_motors = false;
         let mut roller_stand_test = false;
+        // Edges of the bindable keys that passed the release gate, for the key settings' engine.
+        let mut key_edges: Vec<(keymap::Key, bool)> = Vec::new();
         for &edge in &edges {
             // Select is the one button read on its release: a short press stops, a long hold shuts
             // down, and which it was is only known when the thumb comes off.
@@ -1243,30 +1403,27 @@ fn main() -> std::process::ExitCode {
                 let allowed = input.buttons.release(button);
                 if button == Button::Select && allowed {
                     select_released = true;
+                } else if allowed && let Some(key) = key_of_button(button) {
+                    key_edges.push((key, false));
                 }
             }
             if let PadEdge::Pressed(button) = edge
                 && input.buttons.allows(button)
             {
                 match button {
+                    // Start and Select are locked (control.68): never in the key settings.
                     Button::Start => toggle_enable = true,
-                    Button::North => toggle_head = true,
-                    Button::East => toggle_body = true,
-                    Button::LeftThumb => roller_stand_test = true,
-                    // The five bindable ones. What each runs is `[pad]` in the config; this
-                    // only knows which physical control was pressed.
+                    // Select is handled on release — see `SelectButton`.
+                    Button::Select => {}
+                    // Everything else is the key settings' (`keymap`): which function each key,
+                    // or modifier + key, runs.
                     //
                     // gilrs names the *bumpers* `LeftTrigger`/`RightTrigger`; the analog
                     // triggers are `LeftTrigger2`/`RightTrigger2`. Getting that backwards binds
                     // a skill to a control nobody presses.
-                    // Select is handled on release — see `SelectButton`.
-                    Button::Select => {}
-                    // Reboot the servos: the way back from a tripped overload without pulling
-                    // the battery.
-                    Button::DPadRight => reboot_motors = true,
                     _ => {
-                        if let Some(button) = skill_button(button) {
-                            pressed.push(button);
+                        if let Some(key) = key_of_button(button) {
+                            key_edges.push((key, true));
                         }
                     }
                 }
@@ -1347,6 +1504,70 @@ fn main() -> std::process::ExitCode {
             if pad_loss.found() {
                 sound(&mut stream, proto::SoundTag::Greet);
             }
+        }
+
+        // 按键测试 (control.68): Studio's page holds a lease on the mapping socket while it
+        // shows what each key would do. The duck does nothing meanwhile — every key is only shown —
+        // except Select, which stays the emergency stop. Entering clears every latch once, as the
+        // mapping pause does; leaving waits for every key still held to be let go first.
+        let holds_trusted = !pad.unverified();
+        let key_test = key_test_until.is_some_and(|until| tick < until);
+        if key_test != key_test_on {
+            key_test_on = key_test;
+            if key_test {
+                tracing::warn!("按键测试 on — keys are shown, not acted on (Select still stops)");
+                if let Err(e) =
+                    mapping_control::pause(&mut input, &mut continuous, &mut stream, true, true)
+                {
+                    tracing::error!(error = %e, "key test pause failed");
+                    return std::process::ExitCode::FAILURE;
+                }
+            } else {
+                tracing::warn!("按键测试 off — keys act again once let go");
+                input.reset();
+                continuous.at = None;
+            }
+            input.buttons = ReleaseGate::baseline(|button| pad.is_pressed(button));
+            publish_keys(
+                &keys_state_path,
+                &keys_path,
+                &keys_cfg,
+                keys_source,
+                keys_error.as_deref(),
+                key_test_on,
+            );
+        }
+        if key_test_on {
+            let select = if holds_trusted || select_released {
+                input.select.tick(
+                    input.buttons.allows(Button::Select) && pad.is_pressed(Button::Select),
+                    select_released,
+                    tick,
+                )
+            } else {
+                SelectAction::Nothing
+            };
+            let call = match select {
+                SelectAction::Nothing => None,
+                SelectAction::Relax => Some(proto::Call::RobotRelax),
+                SelectAction::Shutdown => Some(proto::Call::RobotShutdown),
+            };
+            if let Some(call) = call {
+                input.up = false;
+                tracing::warn!(call = call.method(), "Select during the key test");
+                if let Err(e) = request(&mut stream, &mut next_id, &call) {
+                    tracing::error!(error = %e, "select request failed");
+                    return std::process::ExitCode::FAILURE;
+                }
+            }
+            frame.clear();
+            frame.push(proto::Call::RobotMove(proto::MoveParams::default()));
+            if let Err(e) = continuous.send(&mut stream, &frame, tick) {
+                tracing::error!(error = %e, "send failed");
+                return std::process::ExitCode::FAILURE;
+            }
+            pace(&mut source, tick, period);
+            continue;
         }
 
         // With the duck on its own on, the pad says nothing until somebody touches it, and lets go
@@ -1455,6 +1676,60 @@ fn main() -> std::process::ExitCode {
             tracing::info!("IMU head control off — no attitude to follow");
             input.imu_head = PadImuHead::Off;
         }
+
+        // The key settings: which function each key (or modifier + key) runs this tick.
+        let lt_now = pad.trigger(Button::LeftTrigger2);
+        let rt_now = pad.trigger(Button::RightTrigger2);
+        if input.keys_fresh {
+            input.keys.reset(lt_now, rt_now);
+            input.keys_fresh = false;
+        }
+        let mut held_keys = [false; 14];
+        for button in KEY_BUTTONS {
+            if let Some(key) = key_of_button(button) {
+                held_keys[key] = input.buttons.allows(button) && pad.is_pressed(button);
+            }
+        }
+        let keys_out = input.keys.tick(
+            &keys_cfg,
+            &keymap::Tick {
+                now: tick,
+                edges: &key_edges,
+                held: held_keys,
+                lt: lt_now,
+                rt: rt_now,
+                trusted: holds_trusted,
+                roller_action_ok: roller && pad.name() != "Microduck R17 Web Xbox",
+            },
+        );
+        let mut walk_roller = false;
+        let mut roller_action = false;
+        let mut toggles: Vec<String> = Vec::new();
+        for fired in &keys_out.fired {
+            tracing::info!(key = %fired.spec.text(), function = %fired.function.text(), "key");
+            match &fired.function {
+                keymap::Function::Do(skill) => pressed.push(skill.clone()),
+                keymap::Function::Toggle(name) => toggles.push(name.clone()),
+                keymap::Function::HeadMode => toggle_head = true,
+                keymap::Function::BodyMode => toggle_body = true,
+                keymap::Function::Reboot => reboot_motors = true,
+                keymap::Function::RollerStand => roller_stand_test = true,
+                keymap::Function::WalkRoller => walk_roller = true,
+                keymap::Function::RollerAction => roller_action = true,
+                keymap::Function::Slow
+                | keymap::Function::MouthChirp
+                | keymap::Function::MouthWheee => {}
+            }
+        }
+        // Beeps owed by an earlier toggle (off = two quacks, the second a moment later).
+        beeps.retain(|at| {
+            if *at <= tick {
+                sound(&mut stream, proto::SoundTag::Chirp);
+                false
+            } else {
+                true
+            }
+        });
 
         if toggle_head {
             match attitude {
@@ -1570,42 +1845,47 @@ fn main() -> std::process::ExitCode {
         // The name comes from config and is sent as it was written. `padd` does not check it
         // against anything: which skills exist is the robot's to know, and it answers an unknown
         // one with the list it does have, which is a better error than this side could give.
-        for button in &pressed {
-            // An empty binding is a button switched off on purpose, not a fault.
-            let Some(call) = skill_call(&bindings, button) else {
-                tracing::debug!(button, "no skill bound");
-                continue;
-            };
+        for skill in &pressed {
+            let call = proto::Call::RobotDo(proto::DoParams {
+                skill: skill.clone(),
+            });
             if let Err(e) = request(&mut stream, &mut next_id, &call) {
                 tracing::error!(error = %e, "skill request failed");
                 return std::process::ExitCode::FAILURE;
             }
         }
 
-        // X held: keep a chaining skill going. The robot starts another when a request lands
-        // near the end of the current one, so "held" is spelled "resent every tick" — as a
-        // notification, because fifty answered requests a second would spend their time waiting
-        // on replies, and the press above already got the real answer.
-        //
-        // Whatever X is bound to, not the word "roulade": a skill that does not chain simply
-        // refuses the resend, which costs a notification nobody reads. Only X, because it is the
-        // button the prototype held and the only one anybody holds.
+        // The toggles a key fired (追激光 / 自主 here; the rest through Studio). Heard: one quack
+        // for on, two for off, a questioning one when it did not happen.
+        for name in &toggles {
+            if let Err(e) = run_toggle(
+                &mut stream,
+                &mut next_id,
+                name,
+                &mut requests,
+                &requests_path,
+                &mut beeps,
+                tick,
+            ) {
+                tracing::error!(error = %e, "toggle request failed");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+
+        // A held key keeps a chaining skill going (X, as before, and the roulade wherever it is).
+        // The robot starts another when a request lands near the end of the current one, so
+        // "held" is spelled "resent every tick" — as a notification, because fifty answered
+        // requests a second would spend their time waiting on replies, and the press above
+        // already got the real answer. A skill that does not chain simply refuses the resend.
         //
         // A UDP pad read from a hold-up's queue (`src/udp.rs`) may say a button is *held* from
         // before its client left: then the holds — this resend, Select's shutdown, the D-pad mode
-        // holds — keep their time but fire only once the pad is heard live. Edges still count: a
-        // press or a release really happened.
-        let holds_trusted = !pad.unverified();
-        let held = bindings.skill("x").unwrap_or_default();
-        if holds_trusted
-            && input.buttons.allows(Button::West)
-            && pad.is_pressed(Button::West)
-            && !pressed.contains(&"x")
-            && !held.is_empty()
+        // holds — keep their time but fire only once the pad is heard live (`holds_trusted`).
+        if let Some(held) = &keys_out.chain
             && let Err(e) = notify(
                 &mut stream,
                 &proto::Call::RobotDo(proto::DoParams {
-                    skill: held.to_owned(),
+                    skill: held.clone(),
                 }),
             )
         {
@@ -1670,14 +1950,7 @@ fn main() -> std::process::ExitCode {
         // put wheels on the duck (or taken them off) wants. Sent once per hold, and the target is
         // named rather than toggled — so a request that crosses a switch from somewhere else asks
         // for a mode rather than for "the other one", which could be either by the time it lands.
-        if held_once(
-            input.buttons.allows(Button::DPadUp) && pad.is_pressed(Button::DPadUp),
-            holds_trusted,
-            &mut input.dpad_up_held_since,
-            &mut input.mode_switch_sent,
-            tick,
-            MODE_HOLD,
-        ) {
+        if walk_roller {
             let target = if roller { "walk" } else { "roller" };
             tracing::warn!(
                 target,
@@ -1713,17 +1986,7 @@ fn main() -> std::process::ExitCode {
         // V160: only the real pad can switch roller A crouch/spin. This leaves
         // ordinary walk and all other buttons untouched. The native robotd mode
         // request refuses a change while moving, sitting or mid-skill.
-        if held_once(
-            roller
-                && pad.name() != "Microduck R17 Web Xbox"
-                && input.buttons.allows(Button::DPadLeft)
-                && pad.is_pressed(Button::DPadLeft),
-            holds_trusted,
-            &mut input.dpad_left_held_since,
-            &mut input.roller_action_switch_sent,
-            tick,
-            ROLLER_ACTION_HOLD,
-        ) {
+        if roller_action {
             let requested = if roller_spin {
                 "roller_crouch"
             } else {
@@ -1757,17 +2020,24 @@ fn main() -> std::process::ExitCode {
             }
         }
 
-        let deadzone = |v: f32| control_axis(v, args.deadzone, matches!(&pad, PadNow::Mapped(..)));
-        let left_x = deadzone(pad.value(Axis::LeftStickX));
-        let left_y = deadzone(pad.value(Axis::LeftStickY));
-        let right_x = deadzone(pad.value(Axis::RightStickX));
-        let right_y = deadzone(pad.value(Axis::RightStickY));
+        // Each axis with its own deadzone from the key settings (0.1 unless changed, as before).
+        let calibrated = matches!(&pad, PadNow::Mapped(..));
+        let axis = |i: usize, a: Axis| {
+            keymap::deadzoned(
+                f64::from(pad.value(a)),
+                keys_cfg.sticks[i].deadzone,
+                calibrated,
+            )
+        };
+        let left_x = axis(0, Axis::LeftStickX);
+        let left_y = axis(1, Axis::LeftStickY);
+        let right_x = axis(2, Axis::RightStickX);
+        let right_y = axis(3, Axis::RightStickY);
 
-        // Either trigger opens the mouth; the max wins, as in the prototype — where RT
-        // also chirps and LT rides the wheee, which they now do here too.
-        let trigger = |b: Button| pad.trigger(b);
-        let rt = trigger(Button::RightTrigger2);
-        let lt = trigger(Button::LeftTrigger2);
+        // Either mouth key opens the mouth; the max wins, as in the prototype — where RT
+        // also chirps and LT rides the wheee (the key settings' defaults).
+        let rt = keys_out.chirp;
+        let lt = keys_out.wheee;
         let mouth = input_limits.settings.mouth(rt, lt);
         if let Err(e) = notify(
             &mut stream,
@@ -1813,13 +2083,15 @@ fn main() -> std::process::ExitCode {
         // This tick's continuous intents, as one frame. Reused rather than built fresh:
         // a `Vec` per tick is an allocation fifty times a second to say what the sticks
         // were doing, which is the shape of thing this loop is meant not to do.
-        stick_frame(
+        stick_frame_keys(
             &mut frame,
             input.mode,
             roller,
             &args,
             input_limits.settings,
             [left_x, left_y, right_x, right_y],
+            &keys_cfg,
+            keys_out.slow,
         );
 
         // IMU head control rides in the same frame as the drive: the pad's tilt and the sticks
@@ -1828,6 +2100,8 @@ fn main() -> std::process::ExitCode {
         if input.mode == Mode::Drive
             && let (PadImuHead::Following { reference }, Some(now)) = (input.imu_head, attitude)
         {
+            // The pad's tilt owns the head while it follows: a stick set to the head stands down.
+            frame.retain(|call| !matches!(call, proto::Call::RobotHead(_)));
             frame.push(proto::Call::RobotHead(head_from_pad(
                 pad_imu::relative(reference, now),
                 imu_head_cfg.gain,
@@ -1849,6 +2123,136 @@ fn main() -> std::process::ExitCode {
 
         pace(&mut source, tick, period);
     }
+}
+
+/// How long one `key_test` request keeps the key test on; the page renews it every second.
+const KEY_TEST_LEASE: Duration = Duration::from_secs(3);
+
+/// `{"op":"key_test","on":true|false}` on the mapping socket.
+fn key_test_request(
+    request: &serde_json::Value,
+    until: &mut Option<Instant>,
+    now: Instant,
+) -> serde_json::Value {
+    let fields_ok = request
+        .as_object()
+        .is_some_and(|o| o.keys().all(|k| k == "op" || k == "on"));
+    match request.get("on").and_then(|v| v.as_bool()) {
+        Some(on) if fields_ok => {
+            *until = on.then(|| now + KEY_TEST_LEASE);
+            serde_json::json!({"ok": true, "version": 1, "key_test": on, "lease_s": KEY_TEST_LEASE.as_secs()})
+        }
+        _ => {
+            serde_json::json!({"ok": false, "version": 1, "code": "invalid", "error": "key_test wants {\"on\": true|false}"})
+        }
+    }
+}
+
+/// `pad-keys.json` beside `pad-settings.json` (the card's `--input-settings`), else beside the config.
+fn key_settings_path(args: &Args) -> PathBuf {
+    args.input_settings
+        .as_deref()
+        .unwrap_or(&args.config)
+        .with_file_name(keymap::FILE_NAME)
+}
+
+fn log_keys(path: &Path, source: keymap::Source, error: Option<&str>) {
+    match (source, error) {
+        (keymap::Source::File, _) => {
+            tracing::warn!(path = %path.display(), "key settings loaded")
+        }
+        (keymap::Source::Legacy, _) => {
+            tracing::info!(path = %path.display(), "no key settings file — the usual mapping")
+        }
+        (_, error) => tracing::warn!(
+            path = %path.display(),
+            error = error.unwrap_or(""),
+            "key settings refused — the usual mapping until the file is fixed"
+        ),
+    }
+}
+
+fn publish_keys(
+    state: &Path,
+    path: &Path,
+    cfg: &keymap::Config,
+    source: keymap::Source,
+    error: Option<&str>,
+    key_test: bool,
+) {
+    if let Err(error) = keymap::write_atomic(
+        state,
+        &keymap::state_json(path, cfg, source, error, key_test),
+    ) {
+        tracing::warn!(%error, "key settings read-back not written");
+    }
+}
+
+/// A toggle a key fired. 追激光 and 自主 are robotd's and switched here from `robot.mode`'s answer;
+/// the others go to Studio as a request (it beeps for those).
+fn run_toggle(
+    stream: &mut UnixStream,
+    next_id: &mut u64,
+    name: &str,
+    requests: &mut keymap::Requests,
+    requests_path: &Path,
+    beeps: &mut Vec<Instant>,
+    now: Instant,
+) -> std::io::Result<()> {
+    if keymap::STUDIO_TOGGLES.contains(&name) {
+        match requests.push(requests_path, name) {
+            Ok(seq) => tracing::info!(toggle = name, seq, "toggle handed to Studio"),
+            Err(error) => {
+                tracing::warn!(%error, toggle = name, "cannot hand the toggle to Studio");
+                sound(stream, proto::SoundTag::Inquire);
+            }
+        }
+        return Ok(());
+    }
+    let mode = request(stream, next_id, &proto::Call::RobotMode)?
+        .and_then(|answer| answer.result_as::<proto::ModeResult>().ok());
+    let Some(mode) = mode else {
+        sound(stream, proto::SoundTag::Inquire);
+        return Ok(());
+    };
+    let (call, on) = match name {
+        "laser_track" => (
+            proto::Call::RobotLaserTrack(proto::LaserTrackParams {
+                active: !mode.laser,
+            }),
+            !mode.laser,
+        ),
+        "autonomous" => (
+            proto::Call::RobotAutonomous(proto::AutonomyParams {
+                active: !mode.autonomous,
+            }),
+            !mode.autonomous,
+        ),
+        _ => return Ok(()),
+    };
+    let answer = request(stream, next_id, &call)?;
+    if toggle_accepted(answer.as_ref()) {
+        tracing::warn!(toggle = name, on, "toggled from the pad");
+        beeps.push(now);
+        if !on {
+            beeps.push(now + Duration::from_millis(350));
+        }
+    } else {
+        sound(stream, proto::SoundTag::Inquire);
+    }
+    Ok(())
+}
+
+/// No error and not `accepted: false`.
+fn toggle_accepted(answer: Option<&proto::Response>) -> bool {
+    answer.is_some_and(|a| {
+        a.error.is_none()
+            && a.result
+                .as_ref()
+                .and_then(|r| r.get("accepted"))
+                .and_then(|v| v.as_bool())
+                != Some(false)
+    })
 }
 
 /// The rest of a tick with a pad present: the same tick rate as a Bluetooth pad, but on UDP every
@@ -2809,6 +3213,200 @@ mod tests {
         }
         assert!(!intent_accepted(None));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn key_settings_live_beside_pad_settings_and_report_in_run_padd() {
+        let args = Args::try_parse_from(CARD_1104_ARGV).unwrap();
+        assert_eq!(
+            key_settings_path(&args),
+            Path::new("/etc/robot/feetech-ft5/pad-keys.json")
+        );
+        assert_eq!(
+            args.tap_socket.with_file_name(keymap::STATE_NAME),
+            Path::new("/run/padd/pad-keys.json")
+        );
+        assert_eq!(
+            args.tap_socket.with_file_name(keymap::REQUESTS_NAME),
+            Path::new("/run/padd/pad-requests.json")
+        );
+        // The card's robotd.toml with no key settings file: the five keys as before.
+        let text = std::fs::read_to_string(card_1104("robotd.toml")).unwrap();
+        let bindings = robotd_params::PadBindings::from_text(
+            &card_1104("robotd.toml"),
+            &text,
+            Some(robotd_params::PadProfile::Feetech),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, source, error) = keymap::load(&dir.path().join("pad-keys.json"), &bindings);
+        assert_eq!((source, error), (keymap::Source::Legacy, None));
+        for (key, button, skill) in CARD_1104_PAD {
+            let k = key_of_button(button).unwrap();
+            assert_eq!(
+                cfg.single(k),
+                Some(&keymap::Function::Do(skill.into())),
+                "{key}"
+            );
+        }
+        // Start and Select are no key settings' key, whatever a file says.
+        assert_eq!(key_of_button(Button::Start), None);
+        assert_eq!(key_of_button(Button::Select), None);
+        assert_eq!(key_of_button(Button::Mode), None);
+        assert_eq!(key_of_button(Button::RightThumb), keymap::key_index("r3"));
+        assert!(CONTROL_BUTTONS.contains(&Button::RightThumb));
+    }
+
+    #[test]
+    fn key_test_lease_is_strict_and_expires() {
+        let now = Instant::now();
+        let mut until = None;
+        let r = key_test_request(
+            &serde_json::json!({"op":"key_test","on":true}),
+            &mut until,
+            now,
+        );
+        assert_eq!(r["ok"], true);
+        assert_eq!(until, Some(now + KEY_TEST_LEASE));
+        let r = key_test_request(
+            &serde_json::json!({"op":"key_test","on":false}),
+            &mut until,
+            now,
+        );
+        assert_eq!((r["ok"].as_bool(), until), (Some(true), None));
+        for bad in [
+            serde_json::json!({"op":"key_test"}),
+            serde_json::json!({"op":"key_test","on":"yes"}),
+            serde_json::json!({"op":"key_test","on":true,"extra":1}),
+        ] {
+            let mut until = None;
+            assert_eq!(
+                key_test_request(&bad, &mut until, now)["ok"],
+                false,
+                "{bad}"
+            );
+            assert_eq!(until, None);
+        }
+    }
+
+    #[test]
+    fn slow_halves_the_walk_and_a_head_axis_rides_along_while_driving() {
+        let args = Args::try_parse_from(["padd-feetech"]).unwrap();
+        let limits = input_settings::Settings {
+            mouth_percent: 100.0,
+            head_rad: 2.5,
+        };
+        let mut cfg = keymap::Config::factory();
+        cfg.sticks[3].use_ = "head_pitch".into();
+        let mut frame = Vec::new();
+        stick_frame_keys(
+            &mut frame,
+            Mode::Drive,
+            false,
+            &args,
+            limits,
+            [0.0, 1.0, 0.5, 0.4],
+            &cfg,
+            true,
+        );
+        let proto::Call::RobotMove(m) = &frame[0] else {
+            panic!("move first")
+        };
+        assert!((m.vx - 0.15).abs() < 1e-9 && (m.vyaw + 0.375).abs() < 1e-9);
+        let proto::Call::RobotHead(h) = &frame[1] else {
+            panic!("then the head")
+        };
+        assert!((h.head_pitch + 1.0).abs() < 1e-9);
+        // The factory sticks send no head while walking (as before).
+        stick_frame(
+            &mut frame,
+            Mode::Drive,
+            false,
+            &args,
+            limits,
+            [0.0, 1.0, 0.0, 0.4],
+        );
+        assert_eq!(frame.len(), 1);
+    }
+
+    #[test]
+    fn a_studio_toggle_becomes_a_numbered_request_and_a_laser_toggle_beeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pad-requests.json");
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut reader = BufReader::new(theirs.try_clone().unwrap());
+            let mut seen = Vec::new();
+            for answer in [
+                serde_json::json!({"mode":"walk","laser":true}),
+                serde_json::json!({"accepted":true}),
+                serde_json::json!({"mode":"walk"}),
+                serde_json::json!({"accepted":false,"reason":"no camera"}),
+            ] {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let call: proto::Request = serde_json::from_str(&line).unwrap();
+                seen.push((call.method.clone(), call.params.clone()));
+                let response = proto::Response::ok(call.id, &answer);
+                writeln!(theirs, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+            }
+            // the questioning sound of the refusal, a notification
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            seen.push((line.contains("inquire").to_string(), None));
+            seen
+        });
+        let mut next_id = 1;
+        let mut requests = keymap::Requests::default();
+        let mut beeps = Vec::new();
+        let now = Instant::now();
+        for name in ["follow", "chorale"] {
+            run_toggle(
+                &mut ours,
+                &mut next_id,
+                name,
+                &mut requests,
+                &path,
+                &mut beeps,
+                now,
+            )
+            .unwrap();
+        }
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["requests"][1]["toggle"], "chorale");
+        assert_eq!(written["requests"][1]["seq"], 2);
+        assert_eq!(written["pid"], std::process::id());
+        assert!(beeps.is_empty(), "Studio beeps for its own toggles");
+        // Laser on → off: accepted, two beeps.
+        run_toggle(
+            &mut ours,
+            &mut next_id,
+            "laser_track",
+            &mut requests,
+            &path,
+            &mut beeps,
+            now,
+        )
+        .unwrap();
+        assert_eq!(beeps.len(), 2);
+        // Laser off → on refused: no beep, a questioning quack.
+        run_toggle(
+            &mut ours,
+            &mut next_id,
+            "laser_track",
+            &mut requests,
+            &path,
+            &mut beeps,
+            now,
+        )
+        .unwrap();
+        assert_eq!(beeps.len(), 2);
+        let seen = server.join().unwrap();
+        assert_eq!(seen[1].0, proto::method::ROBOT_LASER_TRACK);
+        assert_eq!(seen[1].1.as_ref().unwrap()["active"], false);
+        assert_eq!(seen[3].1.as_ref().unwrap()["active"], true);
+        assert_eq!(seen[4].0, "true");
     }
 
     #[test]
