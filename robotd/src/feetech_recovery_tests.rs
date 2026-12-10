@@ -1471,3 +1471,94 @@ async fn limp_lb_revalidates_after_torque_readback_and_honors_late_init_or_selec
         task.await.unwrap();
     }
 }
+
+/// Replica (control.69): an emotion's beak reaches the Feetech beak target. The loop re-reads
+/// the intents snapshot mid-tick for a late power/cancel request; control.68 lost the emotion's
+/// frame there, so the beak target stayed shut through every emotion (the head and body too).
+#[tokio::test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+async fn feetech_emotion_opens_the_beak() {
+    use duck_control::model::{MOUTH_INDEX, mouth_target};
+    let emotions = tempfile::tempdir().unwrap();
+    std::fs::write(
+        emotions.path().join("beak_open.json"),
+        r#"{"keyframes": [{"t": 0.0, "mouth": 1.0}, {"t": 4.0, "mouth": 1.0}]}"#,
+    )
+    .unwrap();
+    let mut params = Params::default();
+    params.bus.protocol = params::BusProtocol::Feetech;
+    params.policy.walk = Some(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test-data/walk-teacher14000/policy.onnx"),
+    );
+    params.policy.stand = Some("none".into());
+    params.policy.sitstand = Some("none".into());
+    params.policy.ground_pick = Some("none".into());
+    params.policy.kick_left = Some("none".into());
+    params.policy.kick_right = Some("none".into());
+    params.policy.roulade = Some("none".into());
+    params.safety.limp_fall = false;
+    params.audio.enabled = false;
+    params.audio.greet = false;
+    params.emotions.dir = emotions.path().to_owned();
+    let state = Arc::new(RobotState::new(
+        &params,
+        Path::new("/tmp/unused-robotd.toml"),
+        false,
+        false,
+    ));
+    let intents = Arc::new(Intents::new());
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let io = RecoveryIo {
+        sensors: Sensors {
+            positions: duck_control::deployment::home(),
+            ..Sensors::default()
+        },
+        dropping: Arc::new(AtomicBool::new(false)),
+        fail_write: Arc::new(AtomicBool::new(false)),
+        trace: trace.clone(),
+        missing: 0,
+    };
+    let task = tokio::spawn(control_loop(
+        io,
+        state.clone(),
+        intents.clone(),
+        params,
+        PathBuf::from("/tmp/unused-robotd.toml"),
+        Duration::from_millis(5),
+        Arc::new(|| {}),
+    ));
+    until(|| state.ticks.load(Ordering::Relaxed) > 2).await;
+    assert!(
+        state.policy_error.load_full().is_none(),
+        "real ONNX policy must load: {:?}",
+        state.policy_error.load_full()
+    );
+    intents.request_init();
+    until(|| state.home_start.load_full().is_some_and(|r| r.ready)).await;
+    intents.set_enabled(true);
+    let driving_from = state.ticks.load(Ordering::Relaxed);
+    until(|| state.ticks.load(Ordering::Relaxed) > driving_from + 20).await;
+    let closed = mouth_target(0.0);
+    let beak = |trace: &Trace| trace.writes.last().map(|(_, p)| p[MOUTH_INDEX]);
+    assert!(
+        beak(&trace.lock().unwrap()).is_some_and(|b| (b - closed).abs() < 0.05),
+        "beak shut before the emotion: {:?}",
+        beak(&trace.lock().unwrap())
+    );
+    let played: proto::IntentResult = dispatch(
+        &state,
+        &intents,
+        proto::Id::Number(1),
+        &proto::Call::RobotDo(proto::DoParams {
+            skill: "beak_open".into(),
+        }),
+    )
+    .result_as()
+    .unwrap();
+    assert!(played.accepted, "{played:?}");
+    let open = mouth_target(1.0);
+    until(|| beak(&trace.lock().unwrap()).is_some_and(|b| (b - open).abs() < 0.02)).await;
+    state.shutdown.store(true, Ordering::Relaxed);
+    task.await.unwrap();
+}

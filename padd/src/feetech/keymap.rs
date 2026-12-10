@@ -17,6 +17,10 @@
 //! modifier. Held, it fires nothing; pressing K meanwhile fires `M+K`; let go without a combo, it
 //! fires its own single action then. A modifier no combo uses behaves exactly as before (fires on
 //! press). Only one-shot functions may sit on a combo or on a modifier that is in use.
+//!
+//! Replica control.69: one function may sit on several keys (a converted `[pad]` plus the factory
+//! keys can do that, and it is harmless): a file is no longer refused for it, and the held /
+//! analogue functions follow every key they are on. The read-back lists `multi_key`.
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -385,14 +389,10 @@ impl Config {
     }
 
     /// The rules the page also checks. Called on every file; the factory and legacy settings pass
-    /// by construction (a legacy `[pad]` that binds one skill to two keys is let through — it is
-    /// what that card has always done).
+    /// by construction. One function on several keys is allowed (control.69; control.68 refused
+    /// the whole file for it).
     pub fn validate(&self) -> Result<(), String> {
-        let mut seen = BTreeSet::new();
         for (spec, function) in &self.keys {
-            if !seen.insert(function.clone()) {
-                return Err(format!("「{}」放在了两个键上", function.text()));
-            }
             if spec.modifier.is_some() && function.kind() != Kind::Press {
                 return Err(format!(
                     "组合键 {} 只能放按一下就做的功能（{} 要按住）",
@@ -456,11 +456,13 @@ impl Config {
             .collect()
     }
 
-    fn key_of(&self, function: &Function) -> Option<Key> {
+    /// Every single key `function` is on (control.69: one function may be on several).
+    fn keys_of(&self, function: &Function) -> Vec<Key> {
         self.keys
             .iter()
-            .find(|(s, f)| s.modifier.is_none() && *f == function)
+            .filter(|(s, f)| s.modifier.is_none() && *f == function)
             .map(|(s, _)| s.key)
+            .collect()
     }
 }
 
@@ -636,22 +638,30 @@ impl Engine {
                 k => f64::from(u8::from(t.held[k])),
             }
         };
-        if let Some(key) = config.key_of(&Function::MouthChirp) {
-            out.chirp = pull(key);
+        // On several keys, the furthest pull / any key down.
+        for key in config.keys_of(&Function::MouthChirp) {
+            out.chirp = out.chirp.max(pull(key));
         }
-        if let Some(key) = config.key_of(&Function::MouthWheee) {
-            out.wheee = pull(key);
+        for key in config.keys_of(&Function::MouthWheee) {
+            out.wheee = out.wheee.max(pull(key));
         }
-        if let Some(key) = config.key_of(&Function::Slow) {
-            out.slow = level(key);
+        for key in config.keys_of(&Function::Slow) {
+            out.slow |= level(key);
         }
-        for (function, threshold) in [
+        // A hold on several keys: each key keeps its own timer (`holds` is per key).
+        let hold_keys: Vec<(Function, Duration, Key)> = [
             (Function::WalkRoller, WALK_ROLLER_HOLD),
             (Function::RollerAction, ROLLER_ACTION_HOLD),
-        ] {
-            let Some(key) = config.key_of(&function) else {
-                continue;
-            };
+        ]
+        .into_iter()
+        .flat_map(|(f, threshold)| {
+            config
+                .keys_of(&f)
+                .into_iter()
+                .map(move |key| (f.clone(), threshold, key))
+        })
+        .collect();
+        for (function, threshold, key) in hold_keys {
             let pressed = level(key) && (function != Function::RollerAction || t.roller_action_ok);
             let (since, sent) = self.holds.entry(key).or_insert((None, false));
             if pressed {
@@ -805,7 +815,7 @@ pub fn state_json(
         "error": error,
         "key_test": key_test,
         "config": config.to_json(),
-        "features": ["keys", "combos", "toggles", "sticks", "key_test", "slow"],
+        "features": ["keys", "combos", "toggles", "sticks", "key_test", "slow", "multi_key"],
     })
 }
 
@@ -961,9 +971,16 @@ mod tests {
 
     #[test]
     fn bad_files_are_refused_with_a_reason() {
+        // control.69: one function on two keys is a valid file, and both keys fire it.
         let mut v = base();
         v["keys"]["south"] = json!("do:kick_left");
-        assert!(cfg(v).unwrap_err().contains("两个键"));
+        let c = cfg(v).unwrap();
+        let mut engine = Engine::default();
+        let at = Instant::now();
+        for key in ["south", "lb"] {
+            let out = run(&mut engine, &c, at, &[(key, true), (key, false)]);
+            assert_eq!(fired(&out), ["do:kick_left"], "{key}");
+        }
         let mut v = base();
         v["keys"]["lb+south"] = json!("do:yes");
         assert!(cfg(v).unwrap_err().contains("修饰键"), "LB not a modifier");
@@ -1278,5 +1295,59 @@ mod tests {
             "calibrated pads keep theirs"
         );
         assert_eq!(deadzoned(0.15, 0.2, true), 0.0, "unless raised");
+    }
+
+    /// control.69: a converted `[pad]` RB = hop_stable plus the factory L3 = hop_stable loads as
+    /// a file, and a held or analogue function on two keys follows both.
+    #[test]
+    fn one_function_on_several_keys_loads_and_every_key_works() {
+        let mut v = base();
+        v["keys"]["rb"] = json!("do:hop_stable");
+        v["keys"]["r3"] = json!("sys:slow");
+        v["keys"]["dl"] = json!("sys:slow");
+        v["keys"]["dd"] = json!("sys:walk_roller");
+        let c = cfg(v).unwrap();
+        assert_eq!(Config::from_json(&c.to_json().to_string()).unwrap(), c);
+        let t = Instant::now();
+        let mut e = Engine::default();
+        for key in ["rb", "l3"] {
+            let out = run(&mut e, &c, t, &[(key, true), (key, false)]);
+            assert_eq!(fired(&out), ["do:hop_stable"], "{key}");
+        }
+        for key in ["r3", "dl"] {
+            let mut e = Engine::default();
+            assert!(run(&mut e, &c, t, &[(key, true)]).slow, "{key}");
+        }
+        for key in ["du", "dd"] {
+            let mut e = Engine::default();
+            let mut held = [false; 14];
+            held[k(key)] = true;
+            let mut tick = |at: Instant| {
+                e.tick(
+                    &c,
+                    &Tick {
+                        now: at,
+                        edges: &[],
+                        held,
+                        lt: 0.0,
+                        rt: 0.0,
+                        trusted: true,
+                        roller_action_ok: false,
+                    },
+                )
+            };
+            assert!(tick(t).fired.is_empty());
+            let out = tick(t + WALK_ROLLER_HOLD);
+            assert_eq!(fired(&out), ["sys:walk_roller"], "{key}");
+            assert_eq!(out.fired[0].spec.key, k(key));
+        }
+        // The read-back tells Studio this padd takes such a file.
+        let state = state_json(std::path::Path::new("x"), &c, Source::File, None, false);
+        assert!(
+            state["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("multi_key"))
+        );
     }
 }

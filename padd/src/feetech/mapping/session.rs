@@ -9,7 +9,7 @@ use std::{
 const LEASE: Duration = Duration::from_secs(5);
 const NEUTRAL: Duration = Duration::from_millis(300);
 const MAX_FILE: u64 = 262_144;
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     schema: u8,
@@ -48,7 +48,56 @@ pub struct Engine {
     neutral_since: Option<Instant>,
     default: Mapped,
     default_axes: Vec<u16>,
+    /// Replica (control.69, #73): `identity(device)`, taken when the device is attached. Only
+    /// [`Self::attach`] replaces the device; an event changes a button's `pressed` or an axis's
+    /// `value`, neither of which is in the identity. [`Self::profile`] runs every tick (through
+    /// [`Self::custom`]), and the identity is a JSON serialization and two hashes.
+    device_id: Option<String>,
     pub generation: u64,
+}
+/// Replica (control.69, #73): what `mapping-state.json` says, borrowed from the engine. Compared
+/// on every gate (three a tick) without building or serializing anything; the JSON is built only
+/// when it differs from what was last written. It is the whole of the file's changing content,
+/// read from the engine's live fields — not a counter that each change has to remember to bump.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Published<'a> {
+    pub output_blocked: bool,
+    /// `(id, node)` of the attached device.
+    pub device: Option<(&'a str, &'a str)>,
+    pub profile: Option<&'a Profile>,
+}
+/// [`Published`], as last written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublishedState {
+    output_blocked: bool,
+    device: Option<(String, String)>,
+    profile: Option<Profile>,
+}
+impl Published<'_> {
+    pub fn to_state(self) -> PublishedState {
+        PublishedState {
+            output_blocked: self.output_blocked,
+            device: self
+                .device
+                .map(|(id, node)| (id.to_owned(), node.to_owned())),
+            profile: self.profile.cloned(),
+        }
+    }
+    /// The file's content: the same object control.68 cut out of [`Engine::status`].
+    pub fn json(self) -> Value {
+        json!({"version":1,"pid":std::process::id(),"output_blocked":self.output_blocked,"device":self.device.map(|(id,node)|json!({"id":id,"node":node})),"profile":self.profile})
+    }
+}
+impl PublishedState {
+    pub fn is(&self, now: &Published<'_>) -> bool {
+        self.output_blocked == now.output_blocked
+            && self
+                .device
+                .as_ref()
+                .map(|(id, node)| (id.as_str(), node.as_str()))
+                == now.device
+            && self.profile.as_ref() == now.profile
+    }
 }
 impl Engine {
     pub fn new(directory: PathBuf) -> Self {
@@ -111,6 +160,7 @@ impl Engine {
             neutral_since: None,
             default: map(&Bindings::new(), &empty_device()),
             default_axes: vec![0, 1, 3, 4],
+            device_id: None,
             generation: 0,
         }
     }
@@ -120,6 +170,7 @@ impl Engine {
         }
         self.events.clear();
         self.valid = device.is_some();
+        self.device_id = device.as_ref().map(identity);
         self.device = device;
         if self.profile().is_some() {
             self.wait();
@@ -166,8 +217,10 @@ impl Engine {
             self.neutral_since = None;
         }
     }
-    pub fn set_default(&mut self, mapped: Mapped) {
-        self.default = mapped;
+    /// Replica (control.69, #73): the gilrs reading of the pad, written into the default mapping
+    /// in place — what `set_default(Mapped::from_pad(pad))` did every tick, without two new maps.
+    pub fn refresh_default(&mut self, pad: &crate::PadNow<'_>) {
+        self.default.refresh_from_pad(pad);
     }
     pub fn set_default_axes(&mut self, codes: Vec<u16>) {
         self.default_axes = codes;
@@ -217,8 +270,20 @@ impl Engine {
         let d = self.device.as_ref()?;
         self.store
             .profiles
-            .get(&identity(d))
+            .get(self.device_id.as_deref()?)
             .filter(|p| validate(&p.bindings, d, true).is_ok())
+    }
+    /// Replica (control.69, #73): see [`Published`].
+    pub fn published(&self) -> Published<'_> {
+        Published {
+            output_blocked: self.blocked(),
+            device: self
+                .device
+                .as_ref()
+                .zip(self.device_id.as_deref())
+                .map(|(d, id)| (id, d.node.as_str())),
+            profile: self.profile(),
+        }
     }
     fn wait(&mut self) {
         let changed = self.session.is_some() || !self.waiting;
@@ -1061,5 +1126,32 @@ mod tests {
         assert_eq!(e.status(t)["output_blocked"], true);
         e.tick(t + Duration::from_millis(602));
         assert_eq!(e.status(t)["output_blocked"], false);
+    }
+    /// Replica (control.69, #73): the in-place refresh of the default mapping gives exactly what
+    /// `set_default(Mapped::from_pad(pad))` gave, from the start and from any earlier reading.
+    #[test]
+    fn refreshing_the_default_in_place_matches_a_fresh_reading() {
+        use crate::udp::{receiver::Frame, wire::Buttons};
+        let frame = |held: u16, values: [f64; 6]| Frame {
+            peer: "127.0.0.1:9".parse().unwrap(),
+            before: Buttons::NONE,
+            held: Buttons(held),
+            values,
+            edges: vec![],
+            new_session: false,
+            unverified: false,
+        };
+        let (_dir, mut e, _) = setup();
+        for f in [
+            frame(0, [0.0; 6]),
+            frame(0b1011_0000_0101, [0.5, -0.25, 0.125, -1.0, 0.3, 0.9]),
+            frame(0xffff, [1.0, 1.0, -1.0, -1.0, 1.0, 1.0]),
+            frame(0, [0.0; 6]),
+        ] {
+            let pad = crate::PadNow::Udp(&f);
+            e.refresh_default(&pad);
+            // No valid device: the mapped output is the default.
+            assert_eq!(e.mapped(), Mapped::from_pad(&pad));
+        }
     }
 }

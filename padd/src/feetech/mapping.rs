@@ -35,24 +35,38 @@ pub struct Mapped {
     pub axes: BTreeMap<String, f64>,
 }
 impl Mapped {
+    #[cfg(test)]
     pub fn from_pad(pad: &crate::PadNow<'_>) -> Self {
-        use gilrs::{Axis, Button};
         Self {
             buttons: ROLE_BUTTONS
                 .into_iter()
                 .map(|(role, b)| (role.into(), pad.is_pressed(b)))
                 .collect(),
-            axes: [
-                ("lx", f64::from(pad.value(Axis::LeftStickX))),
-                ("ly", -f64::from(pad.value(Axis::LeftStickY))),
-                ("rx", f64::from(pad.value(Axis::RightStickX))),
-                ("ry", -f64::from(pad.value(Axis::RightStickY))),
-                ("lt", pad.trigger(Button::LeftTrigger2)),
-                ("rt", pad.trigger(Button::RightTrigger2)),
-            ]
-            .into_iter()
-            .map(|(r, v)| (r.into(), v))
-            .collect(),
+            axes: pad_axes(pad)
+                .into_iter()
+                .map(|(r, v)| (r.into(), v))
+                .collect(),
+        }
+    }
+    /// Replica (control.69, #73): [`Self::from_pad`] written into `self` in place — the same
+    /// keys and values once it has run, without allocating two maps on every 50 Hz tick.
+    pub fn refresh_from_pad(&mut self, pad: &crate::PadNow<'_>) {
+        for (role, b) in ROLE_BUTTONS {
+            let pressed = pad.is_pressed(b);
+            match self.buttons.get_mut(role) {
+                Some(old) => *old = pressed,
+                None => {
+                    self.buttons.insert(role.into(), pressed);
+                }
+            }
+        }
+        for (role, value) in pad_axes(pad) {
+            match self.axes.get_mut(role) {
+                Some(old) => *old = value,
+                None => {
+                    self.axes.insert(role.into(), value);
+                }
+            }
         }
     }
     pub fn is_pressed(&self, button: gilrs::Button) -> bool {
@@ -96,6 +110,18 @@ impl Mapped {
             })
             .collect()
     }
+}
+/// The six axis roles of a gilrs pad reading, as [`Mapped::from_pad`] has always read them.
+fn pad_axes(pad: &crate::PadNow<'_>) -> [(&'static str, f64); 6] {
+    use gilrs::{Axis, Button};
+    [
+        ("lx", f64::from(pad.value(Axis::LeftStickX))),
+        ("ly", -f64::from(pad.value(Axis::LeftStickY))),
+        ("rx", f64::from(pad.value(Axis::RightStickX))),
+        ("ry", -f64::from(pad.value(Axis::RightStickY))),
+        ("lt", pad.trigger(Button::LeftTrigger2)),
+        ("rt", pad.trigger(Button::RightTrigger2)),
+    ]
 }
 const ROLE_BUTTONS: [(&str, gilrs::Button); 15] = {
     use gilrs::Button::*;

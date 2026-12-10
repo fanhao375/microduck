@@ -3774,6 +3774,13 @@ mod hd1910_transport_tests {
         imu_reserved: u8,
         identity_missing_reads: usize,
         reject_torque_off_id: Option<u8>,
+        /// Replica (control.69): a script per Sync Read (address, length), taken in order —
+        /// `true` = this request gets no reply (a transaction lost on a flaky bus), `false` =
+        /// answered as normal.
+        dropped_reads: Vec<((u8, u8), bool)>,
+        /// Replica (control.69): the same per Sync Write address — `true` = no servo takes
+        /// this broadcast.
+        lost_writes: Vec<(u8, bool)>,
     }
     type Requests = Arc<Mutex<Vec<(u8, u8, Vec<u8>)>>>;
     struct Emulator {
@@ -3849,6 +3856,14 @@ mod hd1910_transport_tests {
                 let addr = body[1];
                 let len = body[2] as usize;
                 if body[0] == SYNC_WRITE {
+                    {
+                        let mut fault = fault_source.lock().unwrap();
+                        if let Some(at) = fault.lost_writes.iter().position(|(a, _)| *a == addr)
+                            && fault.lost_writes.remove(at).1
+                        {
+                            continue;
+                        }
+                    }
                     for row in body[3..body.len() - 1].chunks_exact(len + 1) {
                         let id = row[0];
                         w.lock().unwrap().push((id, addr, row[1..].to_vec()));
@@ -3877,6 +3892,17 @@ mod hd1910_transport_tests {
                     vec![header[2]]
                 };
                 q.lock().unwrap().push((body[0], addr, ids.clone()));
+                if body[0] == SYNC_READ {
+                    let mut fault = fault_source.lock().unwrap();
+                    if let Some(at) = fault
+                        .dropped_reads
+                        .iter()
+                        .position(|(r, _)| *r == (addr, len as u8))
+                        && fault.dropped_reads.remove(at).1
+                    {
+                        continue;
+                    }
+                }
                 seq = seq.wrapping_add(1);
                 let mut replies = Vec::new();
                 if addr == 0 && header[2] == IMU_ID {
@@ -5340,7 +5366,13 @@ mod hd1910_transport_tests {
         }
         let result = io.set_torque(true).unwrap_err().to_string();
         assert!(result.contains("ID 22"), "{result}");
-        assert!(io.hd1910.diagnostics().restore_pending);
+        // Replica (control.69): the pre-arm P is written back and read back at once (twice:
+        // the arm is tried once more), so nothing is left pending for a relax.
+        assert!(!io.hd1910.diagnostics().restore_pending, "{result}");
+        assert!(result.contains("nothing is left to restore"), "{result}");
+        for id in crate::model::JOINT_IDS {
+            assert_eq!(device.regs.lock().unwrap()[id as usize][50], 32);
+        }
         assert!(
             !device
                 .writes
@@ -5603,10 +5635,22 @@ mod hd1910_transport_tests {
         }
         let result = io.set_torque(true).unwrap_err().to_string();
         assert!(result.contains("ID 22"), "{result}");
-        assert!(io.hd1910.diagnostics().restore_pending);
+        // Replica (control.69): the relax rows are written and confirmed at once, so the next
+        // Start tries again instead of asking for a relax (the restore-failure case, which still
+        // asks, is `an_unconfirmed_put_back_still_refuses_until_relax`).
+        assert!(!io.hd1910.diagnostics().restore_pending, "{result}");
+        for id in crate::model::JOINT_IDS {
+            assert_eq!(
+                &device.regs.lock().unwrap()[id as usize][48..53],
+                &[0xe8, 0x03, 32, 0, 0]
+            );
+        }
         io.read().unwrap();
-        let pending = io.set_torque(true).unwrap_err().to_string();
-        assert!(pending.contains("restoration pending"), "{pending}");
+        let again = io.set_torque(true).unwrap_err().to_string();
+        assert!(
+            again.contains("ID 22") && !again.contains("pending"),
+            "{again}"
+        );
         io.set_torque(false).unwrap();
         for id in crate::model::JOINT_IDS {
             assert_eq!(
@@ -5632,6 +5676,311 @@ mod hd1910_transport_tests {
                 .any(|(_, a, v)| *a == 40 && v[0] == 1),
             "a failed P/D/torque-limit write must never enable torque"
         );
+    }
+
+    /// Replica (control.69): a port with a script per Sync Write address, taken in order —
+    /// `true` = this write fails to send, `false` = sent as normal.
+    type SendScript = Arc<Mutex<Vec<(u8, bool)>>>;
+    struct FailingWritePort {
+        inner: Box<dyn SerialPort>,
+        fail_at: SendScript,
+    }
+    impl std::io::Read for FailingWritePort {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(out)
+        }
+    }
+    impl std::io::Write for FailingWritePort {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > 5 && bytes[4] == SYNC_WRITE {
+                let mut fail_at = self.fail_at.lock().unwrap();
+                if let Some(at) = fail_at.iter().position(|(a, _)| *a == bytes[5])
+                    && fail_at.remove(at).1
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "injected send failure",
+                    ));
+                }
+            }
+            self.inner.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    impl SerialPort for FailingWritePort {
+        forward_port! {
+            fn name(&self) -> Option<String>;
+            fn baud_rate(&self) -> serialport::Result<u32>;
+            fn data_bits(&self) -> serialport::Result<serialport::DataBits>;
+            fn flow_control(&self) -> serialport::Result<serialport::FlowControl>;
+            fn parity(&self) -> serialport::Result<serialport::Parity>;
+            fn stop_bits(&self) -> serialport::Result<serialport::StopBits>;
+            fn timeout(&self) -> Duration;
+            fn set_baud_rate(&mut self, rate: u32) -> serialport::Result<()>;
+            fn set_data_bits(&mut self, bits: serialport::DataBits) -> serialport::Result<()>;
+            fn set_flow_control(&mut self, flow: serialport::FlowControl) -> serialport::Result<()>;
+            fn set_parity(&mut self, parity: serialport::Parity) -> serialport::Result<()>;
+            fn set_stop_bits(&mut self, bits: serialport::StopBits) -> serialport::Result<()>;
+            fn set_timeout(&mut self, timeout: Duration) -> serialport::Result<()>;
+            fn write_request_to_send(&mut self, level: bool) -> serialport::Result<()>;
+            fn write_data_terminal_ready(&mut self, level: bool) -> serialport::Result<()>;
+            fn read_clear_to_send(&mut self) -> serialport::Result<bool>;
+            fn read_data_set_ready(&mut self) -> serialport::Result<bool>;
+            fn read_ring_indicator(&mut self) -> serialport::Result<bool>;
+            fn read_carrier_detect(&mut self) -> serialport::Result<bool>;
+            fn bytes_to_read(&self) -> serialport::Result<u32>;
+            fn bytes_to_write(&self) -> serialport::Result<u32>;
+            fn set_break(&self) -> serialport::Result<()>;
+            fn clear_break(&self) -> serialport::Result<()>;
+            fn clear(&self, buffer: serialport::ClearBuffer) -> serialport::Result<()>;
+        }
+        fn try_clone(&self) -> serialport::Result<Box<dyn SerialPort>> {
+            Ok(Box::new(Self {
+                inner: self.inner.try_clone()?,
+                fail_at: self.fail_at.clone(),
+            }))
+        }
+    }
+    fn failing_writes(bus: Bus) -> (Bus, SendScript) {
+        let fail_at = Arc::new(Mutex::new(Vec::new()));
+        let port = Box::new(FailingWritePort {
+            inner: bus.port,
+            fail_at: fail_at.clone(),
+        });
+        (Bus { port, ..bus }, fail_at)
+    }
+
+    /// One bus transaction of an arm with torque off (control.69).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum ArmOp {
+        /// A Sync Read (address, length): a fault = no reply.
+        Read(u8, u8),
+        /// A Sync Write broadcast at the address: a fault = no servo takes it.
+        Lost(u8),
+        /// A Sync Write at the address: a fault = it fails to send.
+        Send(u8),
+    }
+    /// `script`: per occurrence of `op`, in order, `true` = fault, `false` = clean.
+    fn inject(device: &Emulator, fail_at: &SendScript, op: ArmOp, script: &[bool]) {
+        let mut faults = device.faults.lock().unwrap();
+        for fault in script {
+            match op {
+                ArmOp::Read(a, l) => faults.dropped_reads.push(((a, l), *fault)),
+                ArmOp::Lost(a) => faults.lost_writes.push((a, *fault)),
+                ArmOp::Send(a) => fail_at.lock().unwrap().push((a, *fault)),
+            }
+        }
+    }
+    fn all_faults_used(device: &Emulator, fail_at: &SendScript) -> bool {
+        let faults = device.faults.lock().unwrap();
+        faults.dropped_reads.is_empty()
+            && faults.lost_writes.is_empty()
+            && fail_at.lock().unwrap().is_empty()
+    }
+    /// The ops of a torque-off arm, by path. The gain write and its readback are the ones the
+    /// put-back repeats (50 / 50x1 on the contract-P path, 48 / 48x4 on the file path).
+    fn arm_ops(file: bool) -> Vec<ArmOp> {
+        let mut ops = vec![
+            ArmOp::Read(40, 1),
+            ArmOp::Read(21, 3),
+            ArmOp::Read(33, 1),
+            ArmOp::Read(50, 3),
+            ArmOp::Read(41, 7),
+        ];
+        if file {
+            ops.extend([ArmOp::Lost(48), ArmOp::Send(48), ArmOp::Read(48, 4)]);
+        } else {
+            ops.extend([
+                ArmOp::Lost(50),
+                ArmOp::Send(50),
+                ArmOp::Read(50, 1),
+                ArmOp::Send(51),
+                ArmOp::Send(48),
+            ]);
+        }
+        ops
+    }
+    fn shared_with_put_back(op: ArmOp, file: bool) -> bool {
+        match (op, file) {
+            (ArmOp::Read(a, l), false) => (a, l) == (50, 1),
+            (ArmOp::Read(a, l), true) => (a, l) == (48, 4),
+            (ArmOp::Lost(a) | ArmOp::Send(a), false) => a == 50,
+            (ArmOp::Lost(a) | ArmOp::Send(a), true) => a == 48,
+        }
+    }
+    fn armed_io(file: bool) -> (FeetechIo, Emulator, SendScript) {
+        let (bus, device) = emulator(false);
+        let (bus, fail_at) = failing_writes(bus);
+        let mut io = FeetechIo::from_bus(bus, calibration()).unwrap();
+        if file {
+            io.set_servo_test(Some(FILE_3_0_681));
+        }
+        for _ in 0..30 {
+            io.read().unwrap();
+        }
+        (io, device, fail_at)
+    }
+    fn torque_was_enabled(device: &Emulator) -> bool {
+        device
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, a, v)| *a == 40 && v[0] == 1)
+    }
+    fn armed_like_control68(device: &Emulator, file: bool) {
+        for id in crate::model::JOINT_IDS {
+            let reg = device.regs.lock().unwrap()[id as usize];
+            assert_eq!(reg[40], 1, "ID {id} torque on");
+            if file {
+                assert_eq!(&reg[48..52], &[0xa9, 0x02, 3, 0], "ID {id}");
+            } else {
+                assert_eq!(
+                    &reg[48..52],
+                    &[0xe8, 0x03, crate::deployment::firmware_p(), 0],
+                    "ID {id}"
+                );
+            }
+            assert_eq!(&reg[21..24], &[32, 40, 0], "EEPROM untouched");
+        }
+    }
+
+    /// Replica (control.69): one lost transaction anywhere in a torque-off arm costs nothing —
+    /// the same Start press arms, with no relax in between, and ends in exactly the registers
+    /// a clean arm leaves.
+    #[test]
+    fn one_bus_glitch_in_any_arm_step_does_not_need_a_relax() {
+        for file in [false, true] {
+            for op in arm_ops(file) {
+                let (mut io, device, fail_at) = armed_io(file);
+                inject(&device, &fail_at, op, &[true]);
+                io.set_torque(true)
+                    .unwrap_or_else(|e| panic!("{op:?} (file {file}): {e}"));
+                assert!(all_faults_used(&device, &fail_at), "{op:?} (file {file})");
+                armed_like_control68(&device, file);
+                io.set_torque(false).unwrap();
+                for id in crate::model::JOINT_IDS {
+                    let reg = device.regs.lock().unwrap()[id as usize];
+                    assert_eq!(&reg[48..52], &[0xe8, 0x03, 32, 0], "{op:?} relax");
+                }
+                assert!(!io.hd1910.diagnostics().restore_pending);
+            }
+        }
+    }
+
+    /// Replica (control.69): a step that fails a whole attempt (its re-reads lost too) is
+    /// rolled back, confirmed, and the arm tried once more within the same press. When the
+    /// second try fails as well, the press fails with torque off and the pre-arm gains back,
+    /// and the NEXT press arms without a relax. The control.68 build answered every later
+    /// press with "restoration pending; relax first".
+    #[test]
+    fn a_failed_arm_step_is_rolled_back_and_the_next_start_arms_without_relax() {
+        let lost_attempt = |op: ArmOp| -> Vec<bool> {
+            match op {
+                ArmOp::Read(..) => vec![true; 3],
+                ArmOp::Lost(_) | ArmOp::Send(_) => vec![true],
+            }
+        };
+        for file in [false, true] {
+            for op in arm_ops(file) {
+                // The first attempt fails; within the same press the second one arms.
+                let (mut io, device, fail_at) = armed_io(file);
+                inject(&device, &fail_at, op, &lost_attempt(op));
+                if op == ArmOp::Read(40, 1) {
+                    // Torque state unknown: nothing written, nothing to roll back, no retry.
+                    let e = io.set_torque(true).unwrap_err().to_string();
+                    assert!(e.contains("register 40"), "{e}");
+                    assert!(!io.hd1910.diagnostics().restore_pending);
+                    assert!(!torque_was_enabled(&device));
+                    io.read().unwrap();
+                }
+                io.set_torque(true)
+                    .unwrap_or_else(|e| panic!("{op:?} (file {file}): {e}"));
+                assert!(all_faults_used(&device, &fail_at), "{op:?} (file {file})");
+                armed_like_control68(&device, file);
+                io.set_torque(false).unwrap();
+                assert!(!io.hd1910.diagnostics().restore_pending);
+                if op == ArmOp::Read(40, 1) {
+                    continue;
+                }
+
+                // Both attempts fail and the put-back in between is clean: the press fails, the
+                // gains are back, nothing is pending, and the next press arms.
+                let (mut io, device, fail_at) = armed_io(file);
+                let mut script = lost_attempt(op);
+                if shared_with_put_back(op, file) {
+                    script.push(false);
+                }
+                script.extend(lost_attempt(op));
+                inject(&device, &fail_at, op, &script);
+                let e = io.set_torque(true).unwrap_err().to_string();
+                assert!(
+                    all_faults_used(&device, &fail_at),
+                    "{op:?} (file {file}): {e}"
+                );
+                assert!(e.contains("second try"), "{op:?}: {e}");
+                assert!(!e.contains("pending"), "{op:?}: {e}");
+                assert!(!io.hd1910.diagnostics().restore_pending, "{op:?}");
+                assert!(!torque_was_enabled(&device), "{op:?}");
+                for id in crate::model::JOINT_IDS {
+                    let reg = device.regs.lock().unwrap()[id as usize];
+                    assert_eq!(reg[40], 0);
+                    assert_eq!(reg[50], 32, "{op:?}: pre-arm P back");
+                }
+                io.read().unwrap();
+                io.set_torque(true)
+                    .unwrap_or_else(|e| panic!("{op:?} next press: {e}"));
+                armed_like_control68(&device, file);
+                io.set_torque(false).unwrap();
+                assert!(!io.hd1910.diagnostics().restore_pending);
+            }
+        }
+    }
+
+    /// Replica (control.69): when the put-back itself cannot be read back, the restore rows
+    /// stay, torque stays off, and every Start is refused with "relax first" until a relax
+    /// confirms them — the control.68 safety, with a clearer message.
+    #[test]
+    fn an_unconfirmed_put_back_still_refuses_until_relax() {
+        for file in [false, true] {
+            let (mut io, device, fail_at) = armed_io(file);
+            let verify = if file { (48, 4) } else { (50, 1) };
+            inject(
+                &device,
+                &fail_at,
+                ArmOp::Read(verify.0, verify.1),
+                &[true; 1000],
+            );
+            let e = io.set_torque(true).unwrap_err().to_string();
+            assert!(
+                e.contains("could not be confirmed back") && e.contains("relax first"),
+                "{e}"
+            );
+            assert!(io.hd1910.diagnostics().restore_pending);
+            io.read().unwrap();
+            let pending = io.set_torque(true).unwrap_err().to_string();
+            assert!(
+                pending.contains("restoration pending") && pending.contains("Select"),
+                "{pending}"
+            );
+            assert!(!torque_was_enabled(&device));
+            device.faults.lock().unwrap().dropped_reads.clear();
+            io.set_torque(false).unwrap();
+            assert!(!io.hd1910.diagnostics().restore_pending);
+            for id in crate::model::JOINT_IDS {
+                let reg = device.regs.lock().unwrap()[id as usize];
+                assert_eq!(reg[50], 32, "pre-arm P back after the relax");
+                if file {
+                    assert_eq!(&reg[48..52], &[0xe8, 0x03, 32, 0]);
+                }
+            }
+            io.read().unwrap();
+            io.set_torque(true).unwrap();
+            armed_like_control68(&device, file);
+            io.set_torque(false).unwrap();
+        }
     }
 
     /// File {contract P, 0, 1000} and no file leave every register byte the same after each

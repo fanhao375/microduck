@@ -1062,6 +1062,11 @@ struct RobotState {
     home_recovery: AtomicBool,
     home_start: ArcSwapOption<home_start::Report>,
     enable_refusal: ArcSwapOption<String>,
+    /// Replica (control.69): why the last torque-on (`robot.init`, or the bring-up an
+    /// enable starts) failed, until a torque-on or a relax succeeds. The pad's next Start is
+    /// answered with it rather than with a plain "going HOME" (the press that failed was
+    /// answered before the control loop tried, so it could not say).
+    torque_on_failure: ArcSwapOption<String>,
 
     /// Where the duck is in the sit↔stand cycle, as a [`control::Seat`] byte.
     ///
@@ -1169,6 +1174,7 @@ impl RobotState {
             home_recovery: AtomicBool::new(false),
             home_start: ArcSwapOption::empty(),
             enable_refusal: ArcSwapOption::empty(),
+            torque_on_failure: ArcSwapOption::empty(),
             seat: AtomicU8::new(control::Seat::Up.as_u8()),
             // In memory until `main` opens the robot's own; tests keep it that way.
             vetbook: vetbook::Book::open(None, env!("CARGO_PKG_VERSION")),
@@ -3875,6 +3881,7 @@ async fn control_loop<T: RobotIo>(
                 match (bringup, sensors.as_ref()) {
                     (Bringup::Limp, Some(sensors)) => match safety.set_torque(true) {
                         Ok(()) => {
+                            state.torque_on_failure.store(None);
                             let to = if feetech {
                                 duck_control::deployment::home()
                             } else {
@@ -3890,7 +3897,10 @@ async fn control_loop<T: RobotIo>(
                                 to,
                             };
                         }
-                        Err(e) => tracing::warn!(error = %e, "cannot enable torque"),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "cannot enable torque");
+                            state.torque_on_failure.store(Some(Arc::new(e.to_string())));
+                        }
                     },
                     // Seated: stay seated, stiff. The home pose is the standing one, and ramping a
                     // sitting robot to it straight-legged pushes it over backwards. The seat is held
@@ -3935,6 +3945,9 @@ async fn control_loop<T: RobotIo>(
             Some(intents::PowerRequest::Relax) => match safety.set_torque(false) {
                 Ok(()) => {
                     tracing::warn!("robot.relax: torque off");
+                    // A confirmed relax also confirms any HD1910 restore an earlier failed
+                    // torque-on left; the next Start owes nothing to it.
+                    state.torque_on_failure.store(None);
                     // Back to the start, so the next `init` or Start ramps from wherever the robot
                     // ends up rather than assuming it is still at the home pose.
                     bringup = Bringup::Limp;
@@ -3995,6 +4008,14 @@ async fn control_loop<T: RobotIo>(
         // A power/cancel request can arrive after the top-of-tick snapshot. Use
         // its current enable state before considering a new LB edge.
         snapshot = intents.snapshot();
+        // Replica (control.69): that refresh also wiped what the emotion in progress put in the
+        // snapshot above — head, body pose and beak — so the beak never opened (the mouth target
+        // stayed shut through every emotion on a real duck, 2026-12-11). Put this tick's frame back.
+        if let Some(p) = playing.as_ref()
+            && let Some(frame) = p.frame(tick_start)
+        {
+            frame.apply(&mut snapshot);
+        }
         let recovery_request = intents.take_home_skill();
         if home_recovery {
             let finished = !controller
@@ -5084,6 +5105,7 @@ async fn control_loop<T: RobotIo>(
         {
             match safety.set_torque(true) {
                 Ok(()) => {
+                    state.torque_on_failure.store(None);
                     let to = if feetech {
                         duck_control::deployment::home()
                     } else {
@@ -5107,7 +5129,10 @@ async fn control_loop<T: RobotIo>(
                 // Reported, not fatal, and it stays `Limp` so the next tick tries again: a bus that
                 // dropped one transaction is ordinary, and a robot that refused to ever come up
                 // because of it would be worse than one that keeps asking.
-                Err(e) => tracing::warn!(error = %e, "cannot enable torque; the robot stays limp"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot enable torque; the robot stays limp");
+                    state.torque_on_failure.store(Some(Arc::new(e.to_string())));
+                }
             }
         }
 
@@ -6583,6 +6608,35 @@ async fn serve(
                 tracing::debug!(error = %e, "connection ended");
             }
         });
+    }
+}
+
+/// Replica (control.69): what a Start outside HOME answers. Start always asks for
+/// `robot.init` again — the press may well succeed now — but when the last torque-on failed the
+/// answer says so instead of a plain "going HOME", and says what to do: press Select first when
+/// the servo gains are still waiting to be put back (every torque-on is refused until a relax),
+/// otherwise just Start again.
+fn home_start_reason(last_failure: Option<&str>) -> String {
+    const HOME: &str = "正在回 HOME，策略保持关闭；到位后再次按 Start 进入保持";
+    match last_failure {
+        None => HOME.into(),
+        Some(e) if e.contains("restoration pending") => {
+            "上次上力被拒：舵机增益还没确认恢复。先按 Select 卸力，再按 Start".into()
+        }
+        Some(e)
+            if [
+                "Sync Read",
+                "deadline",
+                "timeout",
+                "checksum",
+                "register 40",
+            ]
+            .iter()
+            .any(|k| e.contains(k)) =>
+        {
+            "上次上力失败（舵机总线没回话），这次重新上力回 HOME；不动就再按一次 Start".into()
+        }
+        Some(e) => format!("上次上力失败（{e}），这次重新上力回 HOME；不动就再按一次 Start"),
     }
 }
 
@@ -8302,9 +8356,13 @@ fn dispatch(
                             Some(id),
                             &proto::IntentResult {
                                 accepted: true,
-                                reason: Some(
-                                    "正在回 HOME，策略保持关闭；到位后再次按 Start 进入保持".into(),
-                                ),
+                                reason: Some(home_start_reason(
+                                    state
+                                        .torque_on_failure
+                                        .load()
+                                        .as_deref()
+                                        .map(String::as_str),
+                                )),
                             },
                         );
                     }
@@ -9757,6 +9815,52 @@ mod tests {
         );
         assert!(r17_enable(&state, &intents, true, false).accepted);
         assert!(intents.enabled());
+    }
+
+    /// Replica (control.69): Start outside HOME still asks for init, and its answer carries
+    /// the last torque-on failure until a torque-on or relax clears it.
+    #[test]
+    fn start_after_a_failed_torque_on_says_why() {
+        let state = r17_guard_state();
+        let intents = Intents::new();
+        state
+            .home_start
+            .store(Some(Arc::new(r17_home_report(20.0))));
+        let plain = r17_enable(&state, &intents, false, true);
+        assert!(plain.accepted && plain.reason.unwrap().contains("正在回 HOME"));
+        assert_eq!(
+            intents.take_power_request(),
+            Some(intents::PowerRequest::Init)
+        );
+        state.torque_on_failure.store(Some(Arc::new(
+            "bus transaction failed: Feetech Sync Read complete but transaction deadline exceeded"
+                .into(),
+        )));
+        let bus = r17_enable(&state, &intents, false, true);
+        assert!(bus.accepted, "Start still retries");
+        assert!(bus.reason.unwrap().contains("舵机总线没回话"));
+        assert_eq!(
+            intents.take_power_request(),
+            Some(intents::PowerRequest::Init)
+        );
+        state.torque_on_failure.store(Some(Arc::new(
+            "bus transaction failed: HD1910 temporary gain restoration pending: ...".into(),
+        )));
+        let pending = r17_enable(&state, &intents, false, true);
+        assert!(pending.accepted);
+        let reason = pending.reason.unwrap();
+        assert!(reason.contains("先按 Select"), "{reason}");
+        assert_eq!(
+            intents.take_power_request(),
+            Some(intents::PowerRequest::Init)
+        );
+        state.torque_on_failure.store(None);
+        assert!(
+            r17_enable(&state, &intents, false, true)
+                .reason
+                .unwrap()
+                .contains("正在回 HOME")
+        );
     }
 
     #[test]

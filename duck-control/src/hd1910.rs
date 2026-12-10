@@ -96,10 +96,12 @@ pub struct SkillPMarker {
 impl State {
     pub fn inspect(&mut self, bus: &mut Bus, calibration: &Calibration) -> Result<()> {
         let ids: Vec<_> = calibration.joints.iter().map(|j| j.id).collect();
-        let saved = bus.sync_read(21, 3, &ids)?;
-        let modes = bus.sync_read(33, 1, &ids)?;
-        let temporary = bus.sync_read(50, 3, &ids)?;
-        let motion = bus.sync_read(41, 7, &ids)?;
+        // Replica (control.69): read-only, so a Sync Read that misses its own deadline is asked
+        // again (bounded); every reply must still be complete.
+        let saved = read_again(bus, 21, 3, &ids)?;
+        let modes = read_again(bus, 33, 1, &ids)?;
+        let temporary = read_again(bus, 50, 3, &ids)?;
+        let motion = read_again(bus, 41, 7, &ids)?;
         let mut snapshots = Vec::with_capacity(ids.len());
         for joint in &calibration.joints {
             let id = joint.id;
@@ -125,20 +127,71 @@ impl State {
         Ok(())
     }
 
+    /// Replica (control.69): a torque-off arm that fails part-way — a Sync Read that
+    /// missed its deadline, a broadcast lost on the wire — no longer leaves the restore pending
+    /// until a relax. What this attempt wrote is put back at once and read back ([`Self::put_back`],
+    /// retried on a bad bus), and only then is the pending state cleared and the arm tried once
+    /// more. A put-back that cannot be confirmed keeps the pending state, and every later arm is
+    /// refused as before, until a relax. With torque already on nothing changes: no restore data
+    /// is made up, nothing is rolled back, and the arm is not repeated.
     pub fn arm(&mut self, bus: &mut Bus, calibration: &Calibration) -> Result<()> {
         if self.applied {
             return Ok(());
         }
-        if self.restore.is_some() || self.test_restore.is_some() {
-            return Err(error(
-                "HD1910 temporary gain restoration pending; relax first",
-            ));
+        if self.restore_pending() {
+            return Err(error(PENDING));
         }
         let ids: Vec<_> = calibration.joints.iter().map(|j| j.id).collect();
-        let off = bus.verify_torque(&ids, false).is_ok();
-        if !off {
-            bus.verify_torque(&ids, true)?;
+        let off = torque_all_off(bus, &ids)?;
+        let first = match self.arm_once(bus, calibration, &ids, off) {
+            Ok(()) => return Ok(()),
+            Err(first) if !off => return Err(first),
+            Err(first) => first,
+        };
+        self.put_back(bus).map_err(|e| {
+            error(format!(
+                "{first}; the pre-arm gains could not be confirmed back ({e}); torque stays off; \
+                 {PENDING}"
+            ))
+        })?;
+        // Never a second attempt on servos that are no longer confirmed off: nothing here wrote
+        // register 40, so this only fails on a bus that cannot answer at all.
+        if !torque_all_off(bus, &ids).unwrap_or(false) {
+            return Err(first);
         }
+        tracing::warn!(
+            error = %first,
+            "HD1910 arm failed with torque off; pre-arm gains confirmed back; trying once more"
+        );
+        match self.arm_once(bus, calibration, &ids, true) {
+            Ok(()) => Ok(()),
+            Err(second) => match self.put_back(bus) {
+                Ok(()) => Err(error(format!(
+                    "{second} (second try; first: {first}); torque stays off, nothing is left to restore"
+                ))),
+                Err(e) => Err(error(format!(
+                    "{second} (second try; first: {first}); the pre-arm gains could not be \
+                     confirmed back ({e}); torque stays off; {PENDING}"
+                ))),
+            },
+        }
+    }
+
+    /// Replica (control.69): restore rows are held (an arm with torque off wrote, or may have
+    /// written, temporary gains that are not confirmed back yet).
+    fn restore_pending(&self) -> bool {
+        self.restore.is_some() || self.test_restore.is_some()
+    }
+
+    /// One arm, the control.68 body after the torque check: inspect, then the file path or the
+    /// contract-P path. `off` = every servo confirmed torque-off before it.
+    fn arm_once(
+        &mut self,
+        bus: &mut Bus,
+        calibration: &Calibration,
+        ids: &[u8],
+        off: bool,
+    ) -> Result<()> {
         self.inspect(bus, calibration)?;
         if let Some(parameters) = self.test_parameters {
             // Returns before write_fixed_settings: the file owns 48..51 on this path.
@@ -151,7 +204,7 @@ impl State {
             .collect();
         if !off {
             verify_gains(bus, &desired)?;
-            write_fixed_settings(bus, &ids)?;
+            write_fixed_settings(bus, ids)?;
             // Existing gains are already correct; do not interrupt torque to
             // reapply them, and do not invent restoration data from another run.
             self.applied = true;
@@ -171,12 +224,35 @@ impl State {
         self.restore = Some(restore);
         bus.sync_write(50, &desired)?;
         verify_gains(bus, &desired)?;
-        write_fixed_settings(bus, &ids)?;
+        write_fixed_settings(bus, ids)?;
         self.applied = true;
         self.armed_p = Some(crate::deployment::firmware_p());
         tracing::warn!(
             "HD1910 temporary P confirmed from model contract; RAM D=0 and limit=1000 written; acceleration preserved"
         );
+        Ok(())
+    }
+
+    /// Replica (control.69): write the held restore rows back and read them back — what a relax
+    /// does after the torque is off — up to [`PUT_BACK_ATTEMPTS`] times on a bad bus (the same
+    /// values each time, with torque off). Each set of rows is forgotten only once its readback
+    /// matched; a failure keeps it, so a later relax still has it.
+    fn put_back(&mut self, bus: &mut Bus) -> Result<()> {
+        if let Some(rows) = self.test_restore.clone() {
+            // P before arm, D=0, limit=1000: the state V167 leaves after relax.
+            attempts("put back 48", || {
+                bus.sync_write(48, &rows)?;
+                crate::hd1910_test::verify(bus, &rows)
+            })?;
+            self.test_restore = None;
+        }
+        if let Some(rows) = self.restore.clone() {
+            attempts("put back 50", || {
+                bus.sync_write(50, &rows)?;
+                verify_gains(bus, &rows)
+            })?;
+            self.restore = None;
+        }
         Ok(())
     }
 
@@ -220,18 +296,8 @@ impl State {
         self.applied = false;
         self.armed_p = None;
         self.velocity_delay = None;
-        if let Some(rows) = &self.test_restore {
-            // P before arm, D=0, limit=1000: the state V167 leaves after relax.
-            bus.sync_write(48, rows)?;
-            crate::hd1910_test::verify(bus, rows)?;
-            self.test_restore = None;
-        }
-        if let Some(rows) = &self.restore {
-            bus.sync_write(50, rows)?;
-            verify_gains(bus, rows)?;
-            self.restore = None;
-        }
-        Ok(())
+        // Replica (control.69): the same writes and readbacks as before, retried on a bad bus.
+        self.put_back(bus)
     }
 
     /// Replica (control.66): the skill P in the servos now, if one is.
@@ -419,9 +485,80 @@ impl State {
     }
 }
 
+/// Replica (control.69): what an arm says while restore rows from an earlier attempt are held.
+/// "restoration pending" stays in it: robotd and the tests key on it.
+const PENDING: &str = "HD1910 temporary gain restoration pending: the gains an earlier torque-on \
+                       wrote are not confirmed back; relax first (pad Select / robot.relax), then Start";
+
+/// Replica (control.69): times one read-only Sync Read is asked during arm / put-back.
+const READ_ATTEMPTS: usize = 3;
+/// Replica (control.69): times the restore rows are written and read back before giving up.
+const PUT_BACK_ATTEMPTS: usize = 3;
+
+/// Replica (control.69): a Sync Read of registers during arm, asked again (each try its own
+/// transaction with its own unchanged deadline) when the bus drops it. Only transport failures
+/// get here — a reply's values are compared by the caller after it.
+fn read_again(
+    bus: &mut Bus,
+    address: u8,
+    length: u8,
+    ids: &[u8],
+) -> Result<std::collections::BTreeMap<u8, Vec<u8>>> {
+    let mut last = None;
+    for attempt in 1..=READ_ATTEMPTS {
+        match bus.sync_read(address, length, ids) {
+            Ok(values) => return Ok(values),
+            Err(e) => {
+                tracing::warn!(address, length, attempt, error = %e, "HD1910 arm read lost; asking again");
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.expect("at least one attempt"))
+}
+
+/// Replica (control.69): run a write-and-read-back up to [`PUT_BACK_ATTEMPTS`] times.
+fn attempts(what: &str, mut once: impl FnMut() -> Result<()>) -> Result<()> {
+    let mut last = None;
+    for attempt in 1..=PUT_BACK_ATTEMPTS {
+        match once() {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(what, attempt, error = %e, "HD1910 restore not confirmed; trying again");
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.expect("at least one attempt"))
+}
+
+/// Replica (control.69): register 40 on every joint, read once more when the bus drops it.
+/// `Ok(true)` = all off, `Ok(false)` = all on; a mix, or no answer, refuses the arm (as the
+/// control.68 pair of `verify_torque` calls did).
+fn torque_all_off(bus: &mut Bus, ids: &[u8]) -> Result<bool> {
+    let states = read_again(bus, 40, 1, ids)
+        .map_err(|problem| error(format!("torque readback at register 40: {problem}")))?;
+    let all = |on: bool| {
+        ids.iter()
+            .all(|id| states.get(id).map(Vec::as_slice) == Some(&[u8::from(on)][..]))
+    };
+    if all(false) {
+        return Ok(true);
+    }
+    if all(true) {
+        return Ok(false);
+    }
+    let id = ids
+        .iter()
+        .find(|id| states.get(*id).map(Vec::as_slice) != Some(&[1u8][..]))
+        .copied()
+        .unwrap_or_default();
+    Err(error(format!("ID {id} torque state true not confirmed")))
+}
+
 fn verify_gains(bus: &mut Bus, rows: &[(u8, Vec<u8>)]) -> Result<()> {
     let ids: Vec<_> = rows.iter().map(|(id, _)| *id).collect();
-    let values = bus.sync_read(50, 1, &ids)?;
+    let values = read_again(bus, 50, 1, &ids)?;
     for (id, expected) in rows {
         if values.get(id) != Some(expected) {
             return Err(error(format!(

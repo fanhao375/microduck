@@ -30,7 +30,13 @@ pub struct Runtime {
     wanted: Option<PathBuf>,
     retry: Instant,
     sentinel: PathBuf,
-    published: Option<Value>,
+    /// Replica (control.69, #73): what the sentinel says, as last written — compared field by
+    /// field with the engine on every gate; control.68 rebuilt the engine's whole status (the raw
+    /// event history included) and a JSON object for that, three times a tick.
+    published: Option<session::PublishedState>,
+    /// How many times the sentinel's JSON was built (tests).
+    #[cfg(test)]
+    built: u64,
     pub edges: Vec<crate::PadEdge>,
 }
 fn hardware(device: &proto::PadInputDevice, virtual_node: bool) -> bool {
@@ -110,6 +116,8 @@ impl Runtime {
             retry: Instant::now(),
             sentinel: socket.with_file_name("mapping-state.json"),
             published: None,
+            #[cfg(test)]
+            built: 0,
             edges: vec![],
         };
         runtime.publish()?;
@@ -119,10 +127,15 @@ impl Runtime {
         self.requests.try_recv().ok()
     }
     pub fn publish(&mut self) -> std::io::Result<()> {
-        let status = self.engine.status(Instant::now());
-        let state = json!({"version":1,"pid":std::process::id(),"output_blocked":self.engine.blocked(),"device":status["device"].as_object().map(|d|json!({"id":d["id"],"node":d["node"]})),"profile":status["profile"]});
-        if self.published.as_ref() == Some(&state) {
+        let now = self.engine.published();
+        if self.published.as_ref().is_some_and(|p| p.is(&now)) {
             return Ok(());
+        }
+        let published = now.to_state();
+        let state = now.json();
+        #[cfg(test)]
+        {
+            self.built += 1;
         }
         let temp = self.sentinel.with_extension("json.tmp");
         let mut file = std::fs::OpenOptions::new()
@@ -137,7 +150,7 @@ impl Runtime {
         file.write_all(b"\n")?;
         file.sync_all()?;
         std::fs::rename(&temp, &self.sentinel)?;
-        self.published = Some(state);
+        self.published = Some(published);
         Ok(())
     }
     pub fn watch(&mut self, pad: Option<&gilrs::Gamepad<'_>>, now: Instant) {
@@ -865,6 +878,180 @@ mod tests {
         assert!(
             directory.join("stop").exists(),
             "fixture timed out without stop marker"
+        );
+    }
+
+    /// What control.68 wrote to `mapping-state.json`: cut out of the engine's whole status.
+    fn control68_state(engine: &Engine) -> Value {
+        let status = engine.status(Instant::now());
+        json!({"version":1,"pid":std::process::id(),"output_blocked":engine.blocked(),"device":status["device"].as_object().map(|d|json!({"id":d["id"],"node":d["node"]})),"profile":status["profile"]})
+    }
+    /// Replica (control.69, #73): the sentinel is built and written exactly when its content
+    /// changes — never while the pad is only used (buttons, sticks, ticks) — and after every
+    /// step it holds what control.68 would have written, so no change is left unpublished.
+    #[test]
+    fn the_mapping_state_is_built_only_when_it_changes_and_never_goes_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::serve(
+            &dir.path().join("mapping.sock"),
+            dir.path().join("profiles"),
+        )
+        .unwrap();
+        let mut last = control68_state(&runtime.engine);
+        let mut built = runtime.built;
+        assert_eq!(built, 1, "published once at start");
+        let t0 = Instant::now();
+        let mut step = |runtime: &mut Runtime, what: &str, change: &dyn Fn(&mut Engine)| {
+            change(&mut runtime.engine);
+            // Three gates a tick, as the main loop runs them.
+            for _ in 0..3 {
+                runtime.publish().unwrap();
+            }
+            let expected = control68_state(&runtime.engine);
+            let disk: Value =
+                serde_json::from_slice(&std::fs::read(&runtime.sentinel).unwrap()).unwrap();
+            assert_eq!(disk, expected, "{what}: the file is what control.68 wrote");
+            let changed = expected != last;
+            assert_eq!(
+                runtime.built,
+                built + u64::from(changed),
+                "{what}: built {} (content changed: {changed})",
+                runtime.built - built
+            );
+            built = runtime.built;
+            last = expected;
+            changed
+        };
+        let begin = |e: &mut Engine, at: Instant| -> String {
+            let id = e.status(at)["device"]["id"].as_str().unwrap().to_owned();
+            let r = e.command(json!({"op":"begin","device_id":id}), true, at);
+            assert_eq!(r["ok"], true, "{r}");
+            r["token"].as_str().unwrap().to_owned()
+        };
+        let neutral = |e: &mut Engine, at: Instant| {
+            e.tick(at);
+            e.tick(at + Duration::from_millis(301));
+        };
+        assert!(!step(&mut runtime, "idle, no pad", &|e| e.tick(t0)));
+        assert!(step(&mut runtime, "pad attached", &|e| {
+            e.attach(Some(crate::mapping::tests::device()))
+        }));
+        for i in 0..400 {
+            assert!(!step(&mut runtime, "pad in use", &|e| {
+                e.event(1, 304, i % 2);
+                e.event(3, (i % 4) as u16, (i % 9) - 4);
+                e.event(3, 16, (i % 3) - 1);
+                e.event(0, 0, 0);
+                e.tick(t0 + Duration::from_millis(20 * i as u64));
+            }));
+        }
+        assert!(!step(&mut runtime, "pad at rest", &|e| {
+            e.event(1, 304, 0);
+            for code in [0, 1, 2, 3, 16] {
+                e.event(3, code, 0);
+            }
+        }));
+        let t = t0 + Duration::from_secs(10);
+        let token = std::cell::RefCell::new(String::new());
+        assert!(step(&mut runtime, "learning begins", &|e| {
+            *token.borrow_mut() = begin(e, t)
+        }));
+        assert!(!step(&mut runtime, "preview", &|e| {
+            let r = e.command(
+                json!({"op":"preview","token":*token.borrow(),"bindings":crate::mapping::tests::complete()}),
+                true,
+                t,
+            );
+            assert_eq!(r["ok"], true, "{r}");
+        }));
+        assert!(step(&mut runtime, "saved", &|e| {
+            let r = e.command(
+                json!({"op":"save","token":*token.borrow(),"name":"mine","bindings":crate::mapping::tests::complete()}),
+                true,
+                t,
+            );
+            assert_eq!(r["ok"], true, "{r}");
+        }));
+        assert!(step(&mut runtime, "neutral after save", &|e| neutral(e, t)));
+        let t = t + Duration::from_secs(1);
+        assert!(step(&mut runtime, "learning again", &|e| {
+            *token.borrow_mut() = begin(e, t)
+        }));
+        assert!(!step(
+            &mut runtime,
+            "cancelled, waiting for neutral",
+            &|e| {
+                let r = e.command(json!({"op":"cancel","token":*token.borrow()}), true, t);
+                assert_eq!(r["ok"], true, "{r}");
+            }
+        ));
+        assert!(step(&mut runtime, "neutral after cancel", &|e| neutral(
+            e, t
+        )));
+        let t = t + Duration::from_secs(1);
+        assert!(step(&mut runtime, "learning to reset", &|e| {
+            *token.borrow_mut() = begin(e, t)
+        }));
+        assert!(step(&mut runtime, "reset", &|e| {
+            let r = e.command(json!({"op":"reset","token":*token.borrow()}), true, t);
+            assert_eq!(r["ok"], true, "{r}");
+        }));
+        assert!(step(&mut runtime, "neutral after reset", &|e| neutral(
+            e, t
+        )));
+        assert!(step(&mut runtime, "events dropped by the kernel", &|e| e
+            .event(0, 3, 0)));
+        assert!(step(&mut runtime, "pad gone", &|e| e.attach(None)));
+        assert!(step(&mut runtime, "the pad back on another node", &|e| {
+            let mut d = crate::mapping::tests::device();
+            d.node = "/dev/input/event9".into();
+            e.attach(Some(d))
+        }));
+        let t = t + Duration::from_secs(1);
+        assert!(step(&mut runtime, "neutral on the new node", &|e| neutral(
+            e, t
+        )));
+        assert!(step(&mut runtime, "reader failed", &|e| e.reader_failed()));
+        assert!(!step(&mut runtime, "idle again", &|e| e
+            .tick(t + Duration::from_secs(1))));
+    }
+    /// Replica (control.69, issue #73): what keeping the mapping state published costs a 50 Hz
+    /// tick on an idle robot with a physical pad attached and a full raw-event history — three
+    /// gates a tick, as the main loop runs them. Prints ns per tick; run with `--ignored
+    /// --nocapture` on a release build to compare builds.
+    #[test]
+    #[ignore = "microbenchmark"]
+    fn idle_publish_cost_per_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::serve(
+            &dir.path().join("mapping.sock"),
+            dir.path().join("profiles"),
+        )
+        .unwrap();
+        runtime.engine.attach(Some(crate::mapping::tests::device()));
+        // A pad that was used: the bounded raw history is full.
+        for i in 0..300 {
+            runtime.engine.event(3, (i % 4) as u16, (i % 7) - 3);
+        }
+        for code in 0..4 {
+            runtime.engine.event(3, code, 0);
+        }
+        let mut t = Instant::now();
+        runtime.engine.tick(t);
+        runtime.publish().unwrap();
+        let ticks = 20_000u32;
+        let started = Instant::now();
+        for _ in 0..ticks {
+            t += Duration::from_millis(20);
+            runtime.engine.tick(t);
+            for _ in 0..3 {
+                runtime.publish().unwrap();
+            }
+        }
+        let per_tick = started.elapsed() / ticks;
+        println!(
+            "idle publish cost: {} ns per tick (3 gates)",
+            per_tick.as_nanos()
         );
     }
 }

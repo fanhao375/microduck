@@ -1301,7 +1301,7 @@ fn main() -> std::process::ExitCode {
                 tick,
             );
             if let Some(pad) = pad.as_ref() {
-                remapping.engine.set_default(mapping::Mapped::from_pad(pad));
+                remapping.engine.refresh_default(pad);
             }
             remapping.engine.tick(tick);
             let result = (|| -> std::io::Result<bool> {
